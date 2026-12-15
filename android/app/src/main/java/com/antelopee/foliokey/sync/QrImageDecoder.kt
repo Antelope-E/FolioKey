@@ -1,0 +1,130 @@
+package com.antelopee.foliokey.sync
+
+import android.content.ContentResolver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
+import com.google.zxing.common.HybridBinarizer
+import java.nio.ByteBuffer
+
+object QrImageDecoder {
+
+    private const val MAX_GALLERY_DECODE_DIM = 1600
+
+    private val qrHints: Map<DecodeHintType, Any> = mapOf(
+        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+        DecodeHintType.TRY_HARDER to true,
+        DecodeHintType.ALSO_INVERTED to true,
+    )
+
+    fun createQrReader(): MultiFormatReader = MultiFormatReader().apply {
+        setHints(qrHints)
+    }
+
+    /**
+     * Decodes a QR code directly from a CameraX YUV_420_888 `planes[0]` (Y luminance) buffer.
+     * Copies row-by-row when `rowStride > width` to handle OEM alignment padding safely.
+     */
+    fun decodeYPlane(
+        yBuffer: ByteBuffer,
+        rowStride: Int,
+        width: Int,
+        height: Int,
+        reader: MultiFormatReader,
+    ): String? {
+        if (width <= 0 || height <= 0 || rowStride < width) return null
+        val packed = ByteArray(width * height)
+        val src = yBuffer.duplicate()
+        src.rewind()
+
+        if (rowStride == width) {
+            val toRead = minOf(src.remaining(), packed.size)
+            src.get(packed, 0, toRead)
+        } else {
+            val rowScratch = ByteArray(rowStride)
+            for (row in 0 until height) {
+                val rem = src.remaining()
+                if (rem < width) break
+                val step = minOf(rem, rowStride)
+                src.get(rowScratch, 0, step)
+                System.arraycopy(rowScratch, 0, packed, row * width, width)
+            }
+        }
+
+        val source = PlanarYUVLuminanceSource(
+            packed,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            false,
+        )
+        return try {
+            runCatching { reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text }.getOrNull()
+                ?: runCatching {
+                    reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source))).text
+                }.getOrNull()
+        } finally {
+            reader.reset()
+        }
+    }
+
+    /**
+     * Decodes a QR code from a gallery image URI on a background dispatcher,
+     * downsampling longest edge to `<= 1600px` to guard against OOM and recycling bitmaps.
+     */
+    fun decodeFromUri(resolver: ContentResolver, uri: Uri): String? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        } ?: return null
+
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        var sampleSize = 1
+        val longest = maxOf(srcW, srcH)
+        while (longest / sampleSize > MAX_GALLERY_DECODE_DIM) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        try {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return null
+            val pixels = IntArray(w * h)
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            val source = RGBLuminanceSource(w, h, pixels)
+            val reader = createQrReader()
+            return try {
+                runCatching {
+                    reader.decode(BinaryBitmap(HybridBinarizer(source)), qrHints).text
+                }.getOrNull() ?: runCatching {
+                    reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrHints).text
+                }.getOrNull()
+            } finally {
+                reader.reset()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+}

@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to FolioKey are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Windows ↔ Android End-to-End Encrypted LAN Sync**:
+  - Local TCP sync host on Windows with `mDNS` discovery (`_foliokey-sync._tcp.local.`) and network interface prioritization favoring physical LAN interfaces over virtual/tunnel adapters.
+  - Mutual peer pairing via one-time QR codes (`foliokey-pair://`) using ephemeral `X25519` key exchange, `HKDF-SHA256` key derivation, `HMAC-SHA256` handshake authentication, and sequenced `AES-256-GCM` transport frames.
+  - Mobile-initiated reverse LAN signaling (zero listening ports on Android): unlocked mobile devices maintain an authenticated foreground presence channel so desktop users can see online peers, trigger on-demand sync, and automatically notify online devices after local vault changes.
+  - Cross-device synchronization of favorites, custom entry ordering, and per-parent folder ordering alongside strongly eventually consistent conflict resolution.
+- **Native Android Client (Kotlin + Jetpack Compose + UniFFI)**:
+  - Offline vault management and OTP generation backed by the shared Rust core over UniFFI `0.29`.
+  - Purely offline CameraX + ZXing QR code scanning for standard `otpauth://` accounts and one-time desktop pairing codes.
+  - Material 3 adaptive multi-density vault grid, long-press drag-and-drop reordering, and tri-state Light / Dark / System theming.
+
+### Changed
+- Unified visual hierarchy, dark-mode surface contrast, hairline borders, and non-stacking top-center pill status notifications across Windows and Android.
+- Streamlined entry editing and lock/onboarding password flows with visibility toggles, strength indicators, and collapsible advanced OTP parameters.
+- Consolidated repository licensing under `GPL-3.0-only` with explicit trademark reservation (`TRADEMARK.md`), bilingual documentation, and security reporting policies.
+
+### Security
+- Android quick unlock binds encrypted credentials to Class 3 strong biometrics (`BIOMETRIC_STRONG`) via Android Keystore / StrongBox `CryptoObject`; paired LAN peer link keys are stored in separate Keystore-backed AES-256-GCM envelopes.
+- Android enables `FLAG_SECURE` by default to prevent screenshots and task-switcher previews and disables Android cloud backup and device transfer (`android:allowBackup="false"`).
+- Windows seals paired LAN peer link keys via Windows DPAPI and wipes ephemeral pairing keys and QR matrices immediately upon expiry or dismissal without displaying plaintext pairing strings.
+
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Windows Desktop Client (Tauri v2 + React)**:
+  - Local encrypted vault lifecycle with Aegis v1 (DB v3) import/export, rolling local backups, and optional Windows DPAPI quick unlock.
+  - Tri-state Light / Dark / System semantic theme with flicker-free Win32 DWM titlebar synchronization and minimalist monochrome icon set.
+  - Hardware-accelerated high-refresh-rate countdown indicators, single-source 1 Hz clock, next-period code pre-display and direct copy, and wipe-on-close offline migration QR codes.
+  - Long-press drag-and-drop reordering for entries and sibling folders, collapsible sidebar, container-query responsive grid density, and full keyboard navigation.
+  - Slide-over live-apply settings drawer, global hotkey recorder, tri-state privacy masking, launch-at-startup, and silent start-to-tray support.
+  - Standard Windows PE version metadata and `asInvoker` execution manifest.
+
+### Security
+- Protected Windows clipboard writes flag copied tokens against `Win+V` clipboard history, cloud clipboard sync, and clipboard monitors, with sequence-verified timed clearing and immediate clearing on vault lock or exit.
+
+## [0.1.0-core] - 2026-12-14
+
+### Added
+- **Shared Rust Core (`foliokey-core`)**:
+  - Aegis Vault v1 (DB v3) compatible encryption and decryption engine (`scrypt` + detached-tag `AES-256-GCM`), supporting multi-slot password tolerance, automatic migration from plaintext and DB v1/v2 formats, and standards-compliant export.
+  - Offline RFC 6238 TOTP (`SHA1` / `SHA256` / `SHA512`), RFC 4226 HOTP, and 5-character Steam Guard generator with tolerant Base32 sanitization and round-trip `otpauth://` URI parsing/export.
+  - Slash-delimited collapsible multi-level folder tree over standard DB v3 groups with segment-safe cascade rename/delete, non-standard OTP metadata preservation, and multi-strategy backup merging.
+  - Version-vector bidirectional sync merger with deletion tombstones, deterministic conflict copies, and encrypted companion sync metadata storage.
+
+### Security
+- Enforced strict `scrypt` memory, work-factor, and slot-count limits to mitigate denial-of-service vault payloads.
+- Implemented two-pass exact-sized serialization into zeroized buffers and full memory erasure on vault session lock or drop.

@@ -1,0 +1,217 @@
+import { memo, useMemo, useSyncExternalStore } from "react";
+import type { NextOtpMode } from "../types";
+import { formatOtpCode } from "../utils/otpFormat";
+import {
+  getSecondClockSnapshot,
+  subscribeSecondClock,
+} from "../utils/secondClock";
+
+interface CountdownIndicatorProps {
+  period: number;
+  syncEpoch: number;
+  nextCode: string | null;
+  nextOtpMode: NextOtpMode;
+  nextOtpThresholdSecs: number;
+  isHidden: boolean;
+  compact: boolean;
+  staticMode?: boolean;
+  onCopyNext: () => void;
+}
+
+const RING_RADIUS = 8;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+const noopSubscribe = () => () => {};
+const getStaticSecondSnapshot = () => Math.floor(Date.now() / 1000);
+
+/**
+ * Isolated GPU-composited countdown ring + bottom progress bar.
+ * Consumes the shared singleton 1Hz clock via `useSyncExternalStore` and freezes
+ * `anchorElapsedMs` per `(period, cycleIdx, syncEpoch)` so running CSS animations
+ * never accelerate by double-shifting `animationDelay`.
+ */
+export const CountdownIndicator = memo(function CountdownIndicator({
+  period,
+  syncEpoch,
+  nextCode,
+  nextOtpMode,
+  nextOtpThresholdSecs,
+  isHidden,
+  compact,
+  staticMode = false,
+  onCopyNext,
+}: CountdownIndicatorProps) {
+  const safePeriod = Math.max(1, period);
+  const nowSec = useSyncExternalStore(
+    staticMode ? noopSubscribe : subscribeSecondClock,
+    staticMode ? getStaticSecondSnapshot : getSecondClockSnapshot
+  );
+
+  const cycleIdx = Math.floor(nowSec / safePeriod);
+  const remaining = Math.max(1, safePeriod - (nowSec % safePeriod));
+
+  // Freeze initial elapsed offset per cycle/epoch so CSS `animationDelay` stays immutable at 1Hz ticks.
+  const anchorElapsedMs = useMemo(() => {
+    const periodMs = safePeriod * 1000;
+    return Date.now() % periodMs;
+  }, [safePeriod, cycleIdx, syncEpoch]);
+
+  const isDanger = remaining <= 5;
+  const isWarn = !isDanger && remaining <= 10;
+
+  const strokeColor = isDanger
+    ? "rgb(var(--danger))"
+    : isWarn
+    ? "rgb(var(--warning))"
+    : "rgb(var(--accent))";
+  const barColor = isDanger
+    ? "bg-danger"
+    : isWarn
+    ? "bg-warn"
+    : "bg-accent/85";
+  const textColor = isDanger
+    ? "text-danger"
+    : isWarn
+    ? "text-warn"
+    : "text-inkSub";
+
+  const showNextPill =
+    Boolean(nextCode) &&
+    (nextOtpMode === "always" ||
+      (nextOtpMode === "threshold" && remaining <= nextOtpThresholdSecs));
+
+  const maskedNext =
+    nextCode && nextCode.length === 5 ? "•••••" : "••• •••";
+  const animKey = `${safePeriod}-${cycleIdx}-${syncEpoch}`;
+
+  const staticFractionRemaining = Math.max(
+    0,
+    Math.min(1, remaining / safePeriod)
+  );
+  const staticDashOffset =
+    RING_CIRCUMFERENCE * (1 - staticFractionRemaining);
+
+  const ringEl = (
+    <div className="flex items-center gap-1.5 order-2 shrink-0">
+      <div
+        className={`relative flex items-center justify-center ${
+          compact ? "fk-compact-ring h-5 w-5" : "h-5 w-5"
+        }`}
+      >
+        <svg className="h-full w-full -rotate-90" viewBox="0 0 20 20">
+          <circle
+            cx="10"
+            cy="10"
+            r={RING_RADIUS}
+            fill="none"
+            stroke="rgb(var(--border-base) / 0.14)"
+            strokeWidth="2"
+          />
+          {staticMode ? (
+            <circle
+              cx="10"
+              cy="10"
+              r={RING_RADIUS}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth="2"
+              strokeDasharray={RING_CIRCUMFERENCE}
+              strokeDashoffset={staticDashOffset}
+              strokeLinecap="butt"
+            />
+          ) : (
+            <circle
+              key={`ring-${animKey}`}
+              cx="10"
+              cy="10"
+              r={RING_RADIUS}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth="2"
+              strokeDasharray={RING_CIRCUMFERENCE}
+              strokeLinecap="butt"
+              className="fk-ring-drain"
+              style={
+                {
+                  "--fk-ring-c": `${RING_CIRCUMFERENCE}`,
+                  animationDuration: `${safePeriod}s`,
+                  animationDelay: `-${anchorElapsedMs}ms`,
+                } as React.CSSProperties
+              }
+            />
+          )}
+        </svg>
+      </div>
+      <span
+        className={`text-[11px] font-mono tabular-nums w-4 text-right font-medium ${textColor}`}
+      >
+        {remaining}
+      </span>
+    </div>
+  );
+
+  const nextPillEl =
+    showNextPill && nextCode ? (
+      <button
+        type="button"
+        title="点击直接安全复制下组验证码"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onCopyNext();
+        }}
+        className="inline-flex items-center gap-1 rounded-md border border-line/10 bg-input hover:border-accent/50 hover:bg-cardHover px-2 py-0.5 text-[10px] text-inkSub hover:text-ink transition-colors whitespace-nowrap shrink-0"
+      >
+        <span className="fk-next-pill-prefix text-inkMuted">下组</span>
+        <span className="font-mono tabular-nums tracking-wide text-ink whitespace-nowrap">
+          {isHidden ? maskedNext : formatOtpCode(nextCode)}
+        </span>
+      </button>
+    ) : null;
+
+  return (
+    <>
+      {compact ? (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {nextPillEl}
+          {ringEl}
+        </div>
+      ) : (
+        <>
+          {nextPillEl && (
+            <div className="fk-std-next-wrap order-2 shrink-0">
+              {nextPillEl}
+            </div>
+          )}
+          {ringEl}
+        </>
+      )}
+
+      {/* Bottom full-width GPU drain progress bar */}
+      <div
+        className={`absolute left-0 right-0 bottom-0 overflow-hidden rounded-b-lg bg-line/[0.06] ${
+          compact ? "h-[1.5px]" : "h-[2px]"
+        }`}
+      >
+        {staticMode ? (
+          <div
+            className={`h-full w-full ${barColor}`}
+            style={{
+              transformOrigin: "left center",
+              transform: `scaleX(${staticFractionRemaining})`,
+            }}
+          />
+        ) : (
+          <div
+            key={`bar-${animKey}`}
+            className={`h-full w-full fk-bar-drain ${barColor}`}
+            style={{
+              animationDuration: `${safePeriod}s`,
+              animationDelay: `-${anchorElapsedMs}ms`,
+            }}
+          />
+        )}
+      </div>
+    </>
+  );
+});

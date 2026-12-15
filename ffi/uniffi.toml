@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "com.antelopee.foliokey.ffi"
+cdylib_name = "foliokey_ffi"
+android = true
+android_cleaner = false

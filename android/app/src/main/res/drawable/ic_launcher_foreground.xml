@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Scaled into the 66dp adaptive icon safe zone (center 256,256, scale ~0.72) -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.72"
+        android:scaleY="0.72">
+        <!-- Bold white folded-folio silhouette (+16px optically centered) -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M156 120 H308 L388 200 V364 C388 379.464 375.464 392 360 392 H156 C140.536 392 128 379.464 128 364 V148 C128 132.536 140.536 120 156 120 Z" />
+        <!-- Fold corner shadow notch -->
+        <path
+            android:fillAlpha="0.28"
+            android:fillColor="#141518"
+            android:pathData="M308 120 L388 200 H328 C316.954 200 308 191.046 308 180 V120 Z" />
+        <!-- Negative-space keyhole cutout -->
+        <path
+            android:fillColor="#141518"
+            android:pathData="M258,200 A36,36 0 1,1 257.99,200 Z" />
+        <path
+            android:fillColor="#141518"
+            android:pathData="M238 258 H278 L288 342 H228 L238 258 Z" />
+    </group>
+</vector>

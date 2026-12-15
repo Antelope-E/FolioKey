@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability / 私密上报安全漏洞
+    url: https://github.com/Antelope-E/FolioKey/security/advisories/new
+    about: Privately report cryptographic, sync protocol, or memory-safety vulnerabilities via GitHub Security Advisories. Never open a public issue or share real 2FA secrets.
