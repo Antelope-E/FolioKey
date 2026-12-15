@@ -170,7 +170,8 @@ cd android
 | :--- | :--- | :--- |
 | `v0.1.0-core` | Shared Rust Aegis crypto, OTP engine, folder tree, version-vector merge & zeroized in-memory vault session | Private pre-release |
 | `v0.2.0` | Windows Tauri v2 desktop app, DPAPI quick unlock, protected clipboard & responsive UI | Private pre-release |
-| `v0.3.0` | Windows E2EE LAN host, Android Jetpack Compose client, reverse LAN signaling & order/favorite sync | **Current (First Public Release)** |
+| `v0.3.0` | Windows E2EE LAN host, Android Jetpack Compose client, reverse LAN signaling & order/favorite sync | First public release |
+| `v0.3.1` | Desktop countdown bar layout fix & unified cross-platform privacy toggle state machine | **Current** |
 | `v0.4.x` | Revocable quick-unlock tokens with periodic master-password re-verification, optional custom vault path & offline keyfile hardening | Planned |
 
 See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes.
