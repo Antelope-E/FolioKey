@@ -24,23 +24,11 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const noopSubscribe = () => () => {};
 const getStaticSecondSnapshot = () => Math.floor(Date.now() / 1000);
 
-/**
- * Isolated GPU-composited countdown ring + bottom progress bar.
- * Consumes the shared singleton 1Hz clock via `useSyncExternalStore` and freezes
- * `anchorElapsedMs` per `(period, cycleIdx, syncEpoch)` so running CSS animations
- * never accelerate by double-shifting `animationDelay`.
- */
-export const CountdownIndicator = memo(function CountdownIndicator({
-  period,
-  syncEpoch,
-  nextCode,
-  nextOtpMode,
-  nextOtpThresholdSecs,
-  isHidden,
-  compact,
-  staticMode = false,
-  onCopyNext,
-}: CountdownIndicatorProps) {
+function useCountdownCycle(
+  period: number,
+  syncEpoch: number,
+  staticMode: boolean
+) {
   const safePeriod = Math.max(1, period);
   const nowSec = useSyncExternalStore(
     staticMode ? noopSubscribe : subscribeSecondClock,
@@ -58,17 +46,55 @@ export const CountdownIndicator = memo(function CountdownIndicator({
 
   const isDanger = remaining <= 5;
   const isWarn = !isDanger && remaining <= 10;
+  const animKey = `${safePeriod}-${cycleIdx}-${syncEpoch}`;
+  const staticFractionRemaining = Math.max(
+    0,
+    Math.min(1, remaining / safePeriod)
+  );
+
+  return {
+    safePeriod,
+    remaining,
+    anchorElapsedMs,
+    isDanger,
+    isWarn,
+    animKey,
+    staticFractionRemaining,
+  };
+}
+
+/**
+ * Isolated GPU-composited countdown ring + optional next-cycle pill.
+ * Consumes the shared singleton 1Hz clock via `useSyncExternalStore` and freezes
+ * `anchorElapsedMs` per `(period, cycleIdx, syncEpoch)` so running CSS animations
+ * never accelerate by double-shifting `animationDelay`.
+ */
+export const CountdownIndicator = memo(function CountdownIndicator({
+  period,
+  syncEpoch,
+  nextCode,
+  nextOtpMode,
+  nextOtpThresholdSecs,
+  isHidden,
+  compact,
+  staticMode = false,
+  onCopyNext,
+}: CountdownIndicatorProps) {
+  const {
+    safePeriod,
+    remaining,
+    anchorElapsedMs,
+    isDanger,
+    isWarn,
+    animKey,
+    staticFractionRemaining,
+  } = useCountdownCycle(period, syncEpoch, staticMode);
 
   const strokeColor = isDanger
     ? "rgb(var(--danger))"
     : isWarn
     ? "rgb(var(--warning))"
     : "rgb(var(--accent))";
-  const barColor = isDanger
-    ? "bg-danger"
-    : isWarn
-    ? "bg-warn"
-    : "bg-accent/85";
   const textColor = isDanger
     ? "text-danger"
     : isWarn
@@ -82,12 +108,7 @@ export const CountdownIndicator = memo(function CountdownIndicator({
 
   const maskedNext =
     nextCode && nextCode.length === 5 ? "•••••" : "••• •••";
-  const animKey = `${safePeriod}-${cycleIdx}-${syncEpoch}`;
 
-  const staticFractionRemaining = Math.max(
-    0,
-    Math.min(1, remaining / safePeriod)
-  );
   const staticDashOffset =
     RING_CIRCUMFERENCE * (1 - staticFractionRemaining);
 
@@ -169,49 +190,77 @@ export const CountdownIndicator = memo(function CountdownIndicator({
       </button>
     ) : null;
 
-  return (
+  return compact ? (
+    <div className="flex items-center gap-1.5 shrink-0">
+      {nextPillEl}
+      {ringEl}
+    </div>
+  ) : (
     <>
-      {compact ? (
-        <div className="flex items-center gap-1.5 shrink-0">
-          {nextPillEl}
-          {ringEl}
-        </div>
-      ) : (
-        <>
-          {nextPillEl && (
-            <div className="fk-std-next-wrap order-2 shrink-0">
-              {nextPillEl}
-            </div>
-          )}
-          {ringEl}
-        </>
+      {nextPillEl && (
+        <div className="fk-std-next-wrap order-2 shrink-0">{nextPillEl}</div>
       )}
-
-      {/* Bottom full-width GPU drain progress bar */}
-      <div
-        className={`absolute left-0 right-0 bottom-0 overflow-hidden rounded-b-lg bg-line/[0.06] ${
-          compact ? "h-[1.5px]" : "h-[2px]"
-        }`}
-      >
-        {staticMode ? (
-          <div
-            className={`h-full w-full ${barColor}`}
-            style={{
-              transformOrigin: "left center",
-              transform: `scaleX(${staticFractionRemaining})`,
-            }}
-          />
-        ) : (
-          <div
-            key={`bar-${animKey}`}
-            className={`h-full w-full fk-bar-drain ${barColor}`}
-            style={{
-              animationDuration: `${safePeriod}s`,
-              animationDelay: `-${anchorElapsedMs}ms`,
-            }}
-          />
-        )}
-      </div>
+      {ringEl}
     </>
+  );
+});
+
+interface CountdownBottomBarProps {
+  period: number;
+  syncEpoch: number;
+  compact: boolean;
+  staticMode?: boolean;
+}
+
+/**
+ * Full-width GPU-composited bottom progress bar mounted directly on the outer
+ * card shell so vertical flex alignment and press-scale transforms never detach it.
+ */
+export const CountdownBottomBar = memo(function CountdownBottomBar({
+  period,
+  syncEpoch,
+  compact,
+  staticMode = false,
+}: CountdownBottomBarProps) {
+  const {
+    safePeriod,
+    anchorElapsedMs,
+    isDanger,
+    isWarn,
+    animKey,
+    staticFractionRemaining,
+  } = useCountdownCycle(period, syncEpoch, staticMode);
+
+  const barColor = isDanger
+    ? "bg-danger"
+    : isWarn
+    ? "bg-warn"
+    : "bg-accent/85";
+
+  return (
+    <div
+      className={`pointer-events-none absolute left-0 right-0 bottom-0 overflow-hidden rounded-b-lg bg-line/[0.06] ${
+        compact ? "h-[1.5px]" : "h-[2px]"
+      }`}
+    >
+      {staticMode ? (
+        <div
+          className={`h-full w-full ${barColor}`}
+          style={{
+            transformOrigin: "left center",
+            transform: `scaleX(${staticFractionRemaining})`,
+          }}
+        />
+      ) : (
+        <div
+          key={`bar-${animKey}`}
+          className={`h-full w-full fk-bar-drain ${barColor}`}
+          style={{
+            animationDuration: `${safePeriod}s`,
+            animationDelay: `-${anchorElapsedMs}ms`,
+          }}
+        />
+      )}
+    </div>
   );
 });

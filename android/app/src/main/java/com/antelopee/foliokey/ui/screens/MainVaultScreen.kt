@@ -1016,8 +1016,7 @@ fun MainVaultScreen(
                                 key = { it.uuid },
                             ) { entry ->
                                 val isFocused = uiState.focusedUuid == entry.uuid
-                                val isRevealed = entry.uuid in uiState.revealedUuids || isFocused
-                                val isMasked = uiState.globalMasked && !isRevealed
+                                val isMasked = uiState.globalMasked && entry.uuid !in uiState.revealedUuids && !isFocused
                                 val isDragging = dragState.draggingUuid == entry.uuid
 
                                 val itemModifier = if (isDragging) {
@@ -1059,6 +1058,7 @@ fun MainVaultScreen(
                                     entry = entry,
                                     snapshot = uiState.otps[uuid],
                                     isMasked = isMasked,
+                                    globalMasked = uiState.globalMasked,
                                     isFocused = isFocused,
                                     hasActiveFocus = uiState.focusedUuid != null,
                                     nextOtpMode = uiState.settings.nextOtpMode,

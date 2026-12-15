@@ -4,7 +4,7 @@
   <p><strong>Offline-first, Aegis-compatible cross-platform 2FA authenticator for Windows &amp; Android with end-to-end encrypted LAN sync</strong></p>
   <p><strong>English</strong> | <a href="./README_zh.md">简体中文</a></p>
   <p>
-    <a href="https://github.com/Antelope-E/FolioKey/releases"><img src="https://img.shields.io/badge/Version-v0.3.0-2563EB?style=flat-square" alt="Version v0.3.0" /></a>
+    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.1-2563EB?style=flat-square" alt="Version v0.3.1" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-D97706?style=flat-square" alt="License: GPL-3.0-only" /></a>
     <a href="#architecture"><img src="https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI-DE5833?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
     <a href="#2-windows-desktop-tauri-v2"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" /></a>

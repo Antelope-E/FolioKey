@@ -4,6 +4,13 @@ All notable changes to FolioKey are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- **Windows**: Fixed bottom linear countdown bars detaching from the physical bottom edge on ungrouped or shorter cards in multi-column grids and eliminated press-scale jitter by anchoring the progress bar directly to the outer card container.
+- **Windows & Android**: Unified the privacy visibility state machine across both platforms into a consistent one-way temporary peek model, resolving global-toggle vs. per-card state inversion and stale-override bugs; aligned desktop header and card eye icons to reflect current state and hid redundant per-card hide controls when global plaintext visibility is active (desktop card eye button and Android card overflow menu hide action).
+- **Android**: Hardened bottom edge-flush progress bar layout on multi-column cards so the countdown bar stays anchored across all density configurations.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

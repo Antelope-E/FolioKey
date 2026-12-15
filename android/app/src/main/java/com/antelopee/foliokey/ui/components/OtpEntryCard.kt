@@ -287,6 +287,7 @@ fun OtpEntryCard(
     entry: FfiVaultEntry,
     snapshot: FfiOtpSnapshot?,
     isMasked: Boolean,
+    globalMasked: Boolean,
     isFocused: Boolean,
     hasActiveFocus: Boolean,
     nextOtpMode: NextOtpMode,
@@ -508,6 +509,7 @@ fun OtpEntryCard(
                     displayCode = displayCode,
                     codeColor = codeColor,
                     isMasked = isMasked,
+                    globalMasked = globalMasked,
                     nextOtpMode = nextOtpMode,
                     showNextCode = showNextCode,
                     nextCodeValue = nextCodeValue,
@@ -546,6 +548,7 @@ fun OtpEntryCard(
                     displayCode = displayCode,
                     codeColor = codeColor,
                     isMasked = isMasked,
+                    globalMasked = globalMasked,
                     nextOtpMode = nextOtpMode,
                     showNextCode = showNextCode,
                     nextCodeValue = nextCodeValue,
@@ -584,6 +587,7 @@ fun OtpEntryCard(
                     displayCode = displayCode,
                     codeColor = codeColor,
                     isMasked = isMasked,
+                    globalMasked = globalMasked,
                     nextOtpMode = nextOtpMode,
                     showNextCode = showNextCode,
                     nextCodeValue = nextCodeValue,
@@ -626,6 +630,7 @@ private fun SingleStandardContent(
     displayCode: String,
     codeColor: Color,
     isMasked: Boolean,
+    globalMasked: Boolean,
     nextOtpMode: NextOtpMode,
     showNextCode: Boolean,
     nextCodeValue: String?,
@@ -684,6 +689,7 @@ private fun SingleStandardContent(
                 expanded = menuExpanded,
                 onExpandChange = onMenuExpandChange,
                 isMasked = isMasked,
+                globalMasked = globalMasked,
                 isFavorite = entry.favorite,
                 nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
                 onCopyNextCode = onCopyNextCode,
@@ -781,6 +787,7 @@ private fun SingleCompactOrMinimalContent(
     displayCode: String,
     codeColor: Color,
     isMasked: Boolean,
+    globalMasked: Boolean,
     nextOtpMode: NextOtpMode,
     showNextCode: Boolean,
     nextCodeValue: String?,
@@ -904,6 +911,7 @@ private fun SingleCompactOrMinimalContent(
                 expanded = menuExpanded,
                 onExpandChange = onMenuExpandChange,
                 isMasked = isMasked,
+                globalMasked = globalMasked,
                 isFavorite = entry.favorite,
                 nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
                 onCopyNextCode = onCopyNextCode,
@@ -948,6 +956,7 @@ private fun MultiColumnContent(
     displayCode: String,
     codeColor: Color,
     isMasked: Boolean,
+    globalMasked: Boolean,
     nextOtpMode: NextOtpMode,
     showNextCode: Boolean,
     nextCodeValue: String?,
@@ -982,6 +991,7 @@ private fun MultiColumnContent(
     val footer = secondaryTitle.ifBlank { entry.note }
 
     Column(
+        verticalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = minHeight),
@@ -1029,6 +1039,7 @@ private fun MultiColumnContent(
                     expanded = menuExpanded,
                     onExpandChange = onMenuExpandChange,
                     isMasked = isMasked,
+                    globalMasked = globalMasked,
                     isFavorite = entry.favorite,
                     nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
                     onCopyNextCode = onCopyNextCode,
@@ -1513,6 +1524,7 @@ private fun EntryActionMenuButton(
     expanded: Boolean,
     onExpandChange: (Boolean) -> Unit,
     isMasked: Boolean,
+    globalMasked: Boolean,
     isFavorite: Boolean,
     nextCode: String?,
     onCopyNextCode: (String) -> Unit,
@@ -1544,14 +1556,16 @@ private fun EntryActionMenuButton(
             expanded = expanded,
             onDismissRequest = { onExpandChange(false) },
         ) {
-            FolioDropdownItem(
-                text = if (isMasked) "显示验证码" else "隐藏验证码",
-                icon = if (isMasked) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                onClick = {
-                    onExpandChange(false)
-                    onToggleReveal()
-                },
-            )
+            if (globalMasked) {
+                FolioDropdownItem(
+                    text = if (isMasked) "显示验证码" else "隐藏验证码",
+                    icon = if (isMasked) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                    onClick = {
+                        onExpandChange(false)
+                        onToggleReveal()
+                    },
+                )
+            }
             if (!nextCode.isNullOrBlank()) {
                 FolioDropdownItem(
                     text = "复制下一周期码",

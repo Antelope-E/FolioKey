@@ -98,6 +98,7 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
 };
 
 const SIDEBAR_COLLAPSED_KEY = "foliokey.sidebarCollapsed";
+const REVEAL_AUTO_HIDE_MS = 10_000;
 
 function toOtpRecord(list: DesktopOtpSnapshot[]): Record<string, DesktopOtpSnapshot> {
   const rec: Record<string, DesktopOtpSnapshot> = {};
@@ -135,9 +136,12 @@ export function App() {
     }
   });
   const [globalHidden, setGlobalHidden] = useState(false);
-  const [toggledUuids, setToggledUuids] = useState<Set<string>>(
+  const [revealedUuids, setRevealedUuids] = useState<Set<string>>(
     () => new Set()
   );
+  const revealTimersRef = useRef<Map<string, number>>(new Map());
+  const globalHiddenRef = useRef(globalHidden);
+  globalHiddenRef.current = globalHidden;
   const [selectedUuid, setSelectedUuid] = useState<string | null>(null);
   const [copiedUuid, setCopiedUuid] = useState<string | null>(null);
 
@@ -336,7 +340,22 @@ export function App() {
       if (saveStateResetTimerRef.current !== null) {
         window.clearTimeout(saveStateResetTimerRef.current);
       }
+      for (const timerId of revealTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      revealTimersRef.current.clear();
     };
+  }, []);
+
+  const clearAllRevealed = useCallback(() => {
+    const timers = revealTimersRef.current;
+    if (timers.size > 0) {
+      for (const timerId of timers.values()) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    }
+    setRevealedUuids((prev) => (prev.size === 0 ? prev : new Set()));
   }, []);
 
   const clearUnlockedUiState = useCallback(() => {
@@ -365,8 +384,8 @@ export function App() {
     setSelectedUuid(null);
     setSearchQuery("");
     setGlobalHidden(false);
-    setToggledUuids(new Set());
-  }, []);
+    clearAllRevealed();
+  }, [clearAllRevealed]);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -407,10 +426,10 @@ export function App() {
         if (seq !== otpFetchSeqRef.current) {
           return null;
         }
-        // Apply privacy flags before/alongside entries & OTPs to prevent 1-frame plaintext flash on unlock.
+        // Always clear per-card temporary reveals on workspace reload; apply default privacy on initial unlock.
+        clearAllRevealed();
         if (applyInitialPrivacy) {
           setGlobalHidden(loadedSettings.hide_codes_by_default);
-          setToggledUuids(new Set());
         }
         setSettings(loadedSettings);
         setSettingsLoaded(true);
@@ -450,7 +469,7 @@ export function App() {
         return null;
       }
     },
-    [pushToast, refreshSyncState]
+    [clearAllRevealed, pushToast, refreshSyncState]
   );
 
   useEffect(() => {
@@ -836,7 +855,7 @@ export function App() {
       }
       if (document.hidden) {
         clearTimer();
-        setToggledUuids(new Set());
+        clearAllRevealed();
         setGlobalHidden(settingsRef.current.hide_codes_by_default);
         return;
       }
@@ -860,7 +879,7 @@ export function App() {
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [vaultStatus?.status, uniquePeriods]);
+  }, [vaultStatus?.status, uniquePeriods, clearAllRevealed]);
 
   const sortedFolderTree = useMemo(
     () => sortFolderTree(folderTree, settings.folder_order),
@@ -1011,21 +1030,68 @@ export function App() {
   );
 
   const handleToggleReveal = useCallback((uuid: string) => {
-    setToggledUuids((prev) => {
-      const next = new Set(prev);
-      if (next.has(uuid)) {
+    if (!globalHiddenRef.current) {
+      return;
+    }
+
+    const existingTimer = revealTimersRef.current.get(uuid);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      revealTimersRef.current.delete(uuid);
+      setRevealedUuids((prev) => {
+        if (!prev.has(uuid)) {
+          return prev;
+        }
+        const next = new Set(prev);
         next.delete(uuid);
-      } else {
-        next.add(uuid);
+        return next;
+      });
+      return;
+    }
+
+    const timerId = window.setTimeout(() => {
+      revealTimersRef.current.delete(uuid);
+      setRevealedUuids((prev) => {
+        if (!prev.has(uuid)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(uuid);
+        return next;
+      });
+    }, REVEAL_AUTO_HIDE_MS);
+    revealTimersRef.current.set(uuid, timerId);
+
+    setRevealedUuids((prev) => {
+      if (prev.has(uuid)) {
+        return prev;
       }
+      const next = new Set(prev);
+      next.add(uuid);
       return next;
     });
   }, []);
 
   const handleToggleGlobalHidden = useCallback(() => {
-    setToggledUuids(new Set());
+    clearAllRevealed();
     setGlobalHidden((prev) => !prev);
-  }, []);
+  }, [clearAllRevealed]);
+
+  const handleSelectFilter = useCallback(
+    (next: ActiveFilter) => {
+      clearAllRevealed();
+      setActiveFilter(next);
+    },
+    [clearAllRevealed]
+  );
+
+  const handleSearchChange = useCallback(
+    (next: string) => {
+      clearAllRevealed();
+      setSearchQuery(next);
+    },
+    [clearAllRevealed]
+  );
 
   const handleReorderVisible = useCallback(
     (reorderedVisibleUuids: string[]) => {
@@ -1077,7 +1143,7 @@ export function App() {
     (partial: UpdateSettingsPayload) => {
       if (partial.hide_codes_by_default !== undefined) {
         setGlobalHidden(partial.hide_codes_by_default);
-        setToggledUuids(new Set());
+        clearAllRevealed();
       }
 
       setSettings((prev) => {
@@ -1146,7 +1212,7 @@ export function App() {
         }
       })();
     },
-    [loadStatus, pushToast]
+    [clearAllRevealed, loadStatus, pushToast]
   );
 
   const handleExportQr = useCallback((entry: EntrySummary) => {
@@ -1255,7 +1321,7 @@ export function App() {
           return;
         }
         if (searchQuery) {
-          setSearchQuery("");
+          handleSearchChange("");
           return;
         }
         if (selectedUuid) {
@@ -1378,6 +1444,7 @@ export function App() {
     searchQuery,
     selectedUuid,
     filteredEntries,
+    handleSearchChange,
     handleToggleGlobalHidden,
     handleCopyOtp,
   ]);
@@ -1423,7 +1490,7 @@ export function App() {
         activeFilter={activeFilter}
         shortcutWarning={vaultStatus.shortcut_warning}
         syncStatus={syncStatus}
-        onSelectFilter={setActiveFilter}
+        onSelectFilter={handleSelectFilter}
         onReorderFolders={handleReorderFolders}
         onCreateFolder={(parentPath) =>
           setFolderDialog({ kind: "create", parentPath })
@@ -1454,7 +1521,7 @@ export function App() {
           searchQuery={searchQuery}
           globalHidden={globalHidden}
           searchInputRef={searchInputRef}
-          onSearchChange={setSearchQuery}
+          onSearchChange={handleSearchChange}
           onToggleGlobalHidden={handleToggleGlobalHidden}
           onAddEntry={handleOpenAddEntry}
         />
@@ -1473,7 +1540,7 @@ export function App() {
             nextOtpMode={settings.next_otp_mode}
             nextOtpThresholdSecs={settings.next_otp_threshold_secs}
             globalHidden={globalHidden}
-            toggledUuids={toggledUuids}
+            revealedUuids={revealedUuids}
             selectedUuid={selectedUuid}
             copiedUuid={copiedUuid}
             searchQuery={searchQuery}

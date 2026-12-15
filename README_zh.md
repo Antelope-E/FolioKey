@@ -4,7 +4,7 @@
   <p><strong>离线优先、兼容 Aegis 格式的 Windows &amp; Android 跨端双因素身份验证器（支持端到端加密局域网同步）</strong></p>
   <p><a href="./README.md">English</a> | <strong>简体中文</strong></p>
   <p>
-    <a href="https://github.com/Antelope-E/FolioKey/releases"><img src="https://img.shields.io/badge/Version-v0.3.0-2563EB?style=flat-square" alt="Version v0.3.0" /></a>
+    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.1-2563EB?style=flat-square" alt="Version v0.3.1" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-D97706?style=flat-square" alt="License: GPL-3.0-only" /></a>
     <a href="#monorepo-架构"><img src="https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI-DE5833?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
     <a href="#2-windows-桌面端tauri-v2"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" /></a>

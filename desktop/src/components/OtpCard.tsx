@@ -21,15 +21,16 @@ import type {
 } from "../types";
 import { buildSafeIconDataUrl, getMonogramAvatar } from "../utils/avatar";
 import { formatOtpCode } from "../utils/otpFormat";
-import { CountdownIndicator } from "./CountdownIndicator";
+import { CountdownBottomBar, CountdownIndicator } from "./CountdownIndicator";
 
 interface OtpCardProps {
   entry: EntrySummary;
   otpSnapshot: DesktopOtpSnapshot | undefined;
   groupNames: string[];
   density: CardDensity;
+  globalHidden: boolean;
   isHidden: boolean;
-  isToggledIndividually: boolean;
+  isRevealedIndividually: boolean;
   isSelected: boolean;
   justCopied: boolean;
   draggable: boolean;
@@ -66,8 +67,9 @@ export const OtpCard = memo(function OtpCard({
   otpSnapshot,
   groupNames,
   density,
+  globalHidden,
   isHidden,
-  isToggledIndividually,
+  isRevealedIndividually,
   isSelected,
   justCopied,
   draggable,
@@ -181,21 +183,25 @@ export const OtpCard = memo(function OtpCard({
         <Star className={`h-3.5 w-3.5 ${entry.favorite ? "fill-warn" : ""}`} />
       </button>
 
-      {isOk && (
+      {isOk && globalHidden && (
         <button
           type="button"
-          title={isHidden ? "显示当前动态码" : "隐藏当前动态码"}
+          title={
+            isHidden
+              ? "已遮罩 · 点击临时显示（10 秒后自动恢复）"
+              : "临时显示中 · 点击立即恢复遮罩"
+          }
           onClick={() => onToggleReveal(entry.uuid)}
           className={`p-1 rounded hover:bg-line/10 transition-colors ${
-            isToggledIndividually
+            isRevealedIndividually
               ? "text-accent"
               : "text-inkMuted hover:text-ink"
           }`}
         >
           {isHidden ? (
-            <Eye className="h-3.5 w-3.5" />
-          ) : (
             <EyeOff className="h-3.5 w-3.5" />
+          ) : (
+            <Eye className="h-3.5 w-3.5" />
           )}
         </button>
       )}
@@ -250,7 +256,7 @@ export const OtpCard = memo(function OtpCard({
         } ${cardSurfaceClass}`}
       >
         <div
-          className={`fk-compact-layout relative w-full px-3 py-2.5 pb-3 min-w-0 transition-transform duration-150 ${
+          className={`fk-compact-layout relative w-full h-full flex flex-col px-3 py-2.5 pb-3 min-w-0 transition-transform duration-150 ${
             isOk && !isDragging && !isOverlay ? "group-active:scale-[0.988]" : ""
           }`}
         >
@@ -361,6 +367,14 @@ export const OtpCard = memo(function OtpCard({
             )}
           </div>
         </div>
+        {isOk && totp && (
+          <CountdownBottomBar
+            period={totp.period}
+            syncEpoch={syncEpoch}
+            compact={true}
+            staticMode={staticMode || isOverlay}
+          />
+        )}
       </div>
     );
   }
@@ -383,7 +397,7 @@ export const OtpCard = memo(function OtpCard({
       } ${cardSurfaceClass}`}
     >
       <div
-        className={`relative w-full p-3.5 pb-4 transition-transform duration-150 ${
+        className={`relative w-full h-full flex flex-col p-3.5 pb-4 transition-transform duration-150 ${
           isOk && !isDragging && !isOverlay ? "group-active:scale-[0.988]" : ""
         }`}
       >
@@ -509,7 +523,7 @@ export const OtpCard = memo(function OtpCard({
       )}
 
       {/* Footer tags */}
-      <div className="mt-2.5 flex items-center justify-between gap-2 min-w-0">
+      <div className="mt-auto pt-2.5 min-h-[20px] flex items-center justify-between gap-2 min-w-0">
         <div className="flex items-center gap-1 min-w-0 overflow-hidden">
           {groupNames.slice(0, 3).map((g) => (
             <span
@@ -531,6 +545,14 @@ export const OtpCard = memo(function OtpCard({
         )}
       </div>
       </div>
+      {isOk && totp && (
+        <CountdownBottomBar
+          period={totp.period}
+          syncEpoch={syncEpoch}
+          compact={false}
+          staticMode={staticMode || isOverlay}
+        />
+      )}
     </div>
   );
 });

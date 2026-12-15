@@ -986,20 +986,18 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleGlobalMask() {
         onUserInteraction()
         clearFocus()
+        revealJobs.values.forEach { it.cancel() }
+        revealJobs.clear()
         _uiState.update { state ->
-            val nextMasked = !state.globalMasked
-            if (!nextMasked) {
-                revealJobs.values.forEach { it.cancel() }
-                revealJobs.clear()
-            }
             state.copy(
-                globalMasked = nextMasked,
-                revealedUuids = if (nextMasked) state.revealedUuids else emptySet(),
+                globalMasked = !state.globalMasked,
+                revealedUuids = emptySet(),
             )
         }
     }
 
     fun toggleCardReveal(uuid: String) {
+        if (!_uiState.value.globalMasked) return
         onUserInteraction()
         val state = _uiState.value
         if (state.focusedUuid == uuid) {
@@ -1358,9 +1356,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setHideCodesByDefault(enabled: Boolean) {
         onUserInteraction()
+        clearFocus()
+        revealJobs.values.forEach { it.cancel() }
+        revealJobs.clear()
         viewModelScope.launch {
             settingsRepository.setHideCodesByDefault(enabled)
-            _uiState.update { it.copy(globalMasked = enabled) }
+            _uiState.update { it.copy(globalMasked = enabled, revealedUuids = emptySet()) }
         }
     }
 

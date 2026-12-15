@@ -78,8 +78,8 @@ export function TopBar({
         onClick={onToggleGlobalHidden}
         title={
           globalHidden
-            ? "当前为隐私遮罩态，点击显示全部动态码 (Ctrl+H)"
-            : "当前显示明文动态码，点击全局遮罩 (Ctrl+H)"
+            ? "当前已开启全局防窥，点击显示全部动态码"
+            : "当前明文显示，点击开启全局防窥"
         }
         className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium active:scale-[0.97] transition-all duration-150 shrink-0 ${
           globalHidden
@@ -92,7 +92,7 @@ export function TopBar({
         ) : (
           <Eye className="h-3.5 w-3.5" />
         )}
-        <span>{globalHidden ? "已遮罩" : "防窥"}</span>
+        <span>{globalHidden ? "防窥中" : "已显示"}</span>
       </button>
 
       <button

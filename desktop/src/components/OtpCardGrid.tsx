@@ -35,7 +35,7 @@ interface OtpCardGridProps {
   nextOtpMode: NextOtpMode;
   nextOtpThresholdSecs: number;
   globalHidden: boolean;
-  toggledUuids: Set<string>;
+  revealedUuids: Set<string>;
   selectedUuid: string | null;
   copiedUuid: string | null;
   searchQuery: string;
@@ -84,7 +84,7 @@ export function OtpCardGrid({
   nextOtpMode,
   nextOtpThresholdSecs,
   globalHidden,
-  toggledUuids,
+  revealedUuids,
   selectedUuid,
   copiedUuid,
   searchQuery,
@@ -243,8 +243,9 @@ export function OtpCardGrid({
           >
             {entries.map((entry) => {
               const snap = otpMap[entry.uuid];
-              const isToggled = toggledUuids.has(entry.uuid);
-              const isHidden = globalHidden !== isToggled;
+              const isRevealedIndividually =
+                globalHidden && revealedUuids.has(entry.uuid);
+              const isHidden = globalHidden && !isRevealedIndividually;
 
               return (
                 <OtpCard
@@ -253,8 +254,9 @@ export function OtpCardGrid({
                   otpSnapshot={snap}
                   groupNames={groupNamesByEntry.get(entry.uuid) ?? []}
                   density={cardDensity}
+                  globalHidden={globalHidden}
                   isHidden={isHidden}
-                  isToggledIndividually={isToggled}
+                  isRevealedIndividually={isRevealedIndividually}
                   isSelected={selectedUuid === entry.uuid}
                   justCopied={copiedUuid === entry.uuid}
                   draggable={canDrag}
@@ -277,13 +279,18 @@ export function OtpCardGrid({
 
         <DragOverlay>
           {activeEntry ? (
-            <OtpCard
-              entry={activeEntry}
-              otpSnapshot={otpMap[activeEntry.uuid]}
-              groupNames={groupNamesByEntry.get(activeEntry.uuid) ?? []}
-              density={cardDensity}
-              isHidden={globalHidden !== toggledUuids.has(activeEntry.uuid)}
-              isToggledIndividually={toggledUuids.has(activeEntry.uuid)}
+            (() => {
+              const activeRevealedIndividually =
+                globalHidden && revealedUuids.has(activeEntry.uuid);
+              return (
+                <OtpCard
+                  entry={activeEntry}
+                  otpSnapshot={otpMap[activeEntry.uuid]}
+                  groupNames={groupNamesByEntry.get(activeEntry.uuid) ?? []}
+                  density={cardDensity}
+                  globalHidden={globalHidden}
+                  isHidden={globalHidden && !activeRevealedIndividually}
+                  isRevealedIndividually={activeRevealedIndividually}
               isSelected={false}
               justCopied={false}
               draggable={false}
@@ -299,8 +306,10 @@ export function OtpCardGrid({
               onExportQr={() => {}}
               onEdit={() => {}}
               onDelete={() => {}}
-              onAdvanceHotp={() => {}}
-            />
+                  onAdvanceHotp={() => {}}
+                />
+              );
+            })()
           ) : null}
         </DragOverlay>
       </DndContext>
