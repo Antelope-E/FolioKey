@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="340" viewBox="0 0 840 340" role="img" aria-label="FolioKey Architecture">
+  <defs>
+    <marker id="sync-arrow-start" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 8 1 L 1 4 L 8 7 Z" fill="#2563EB" />
+    </marker>
+    <marker id="sync-arrow-end" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 7 4 L 0 7 Z" fill="#2563EB" />
+    </marker>
+    <marker id="flow-arrow-end" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 7 4 L 0 7 Z" fill="#64748B" />
+    </marker>
+  </defs>
+
+  <!-- Outer container -->
+  <rect x="8" y="8" width="824" height="324" rx="16" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2" />
+
+  <!-- Top-left card: Windows Desktop -->
+  <rect x="28" y="28" width="296" height="96" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="176" y="57" text-anchor="middle" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Windows Desktop</text>
+  <text x="176" y="79" text-anchor="middle" fill="#475569" font-size="12" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Tauri v2 · React UI</text>
+  <text x="176" y="100" text-anchor="middle" fill="#475569" font-size="11.5" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">DPAPI · TCP &amp; mDNS Host</text>
+
+  <!-- Top-right card: Android App -->
+  <rect x="516" y="28" width="296" height="96" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="664" y="57" text-anchor="middle" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Android App</text>
+  <text x="664" y="79" text-anchor="middle" fill="#475569" font-size="12" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Jetpack Compose · CameraX</text>
+  <text x="664" y="100" text-anchor="middle" fill="#475569" font-size="11.5" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Keystore · LAN Sync Client</text>
+
+  <!-- Bidirectional E2EE LAN Sync connector -->
+  <text x="420" y="61" text-anchor="middle" fill="#2563EB" font-size="11.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">E2EE LAN Sync</text>
+  <line x1="334" y1="76" x2="506" y2="76" stroke="#2563EB" stroke-width="2" marker-start="url(#sync-arrow-start)" marker-end="url(#sync-arrow-end)" />
+  <text x="420" y="96" text-anchor="middle" fill="#475569" font-size="11" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Reverse Signaling</text>
+
+  <!-- Vertical flow: Android -> foliokey-ffi -->
+  <line x1="664" y1="124" x2="664" y2="152" stroke="#64748B" stroke-width="1.6" marker-end="url(#flow-arrow-end)" />
+
+  <!-- Middle-right card: foliokey-ffi -->
+  <rect x="516" y="156" width="296" height="60" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="664" y="181" text-anchor="middle" fill="#0F172A" font-size="14" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">foliokey-ffi</text>
+  <text x="664" y="201" text-anchor="middle" fill="#475569" font-size="11.5" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">UniFFI Bridge · Zeroized Handles</text>
+
+  <!-- Vertical flow: Windows -> foliokey-core (direct) -->
+  <line x1="176" y1="124" x2="176" y2="242" stroke="#64748B" stroke-width="1.6" marker-end="url(#flow-arrow-end)" />
+  <rect x="112" y="174" width="128" height="24" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1" />
+  <text x="176" y="190" text-anchor="middle" fill="#475569" font-size="11" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Direct Rust Crate</text>
+
+  <!-- Vertical flow: foliokey-ffi -> foliokey-core -->
+  <line x1="664" y1="216" x2="664" y2="242" stroke="#64748B" stroke-width="1.6" marker-end="url(#flow-arrow-end)" />
+
+  <!-- Bottom wide card: foliokey-core -->
+  <rect x="28" y="246" width="784" height="68" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5" />
+  <text x="420" y="273" text-anchor="middle" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">foliokey-core — Shared Rust Security Core</text>
+  <text x="420" y="296" text-anchor="middle" fill="#475569" font-size="12" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">Aegis Crypto · OTP Engine · Folder Tree · Version Vectors · E2EE Protocol</text>
+</svg>

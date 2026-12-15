@@ -50,22 +50,13 @@
 
 ## Monorepo 架构
 
-```text
-┌────────────────────────────┐          ┌────────────────────────────┐
-│ Windows 桌面端 (Tauri v2)  │ LAN 加密 │ Android 端 (Compose / M3)  │
-│ React UI · DPAPI · TCP主机 │◄────────►│ 离线扫码 · Keystore · 同步 │
-└──────────────┬─────────────┘ 反向信令 └─────────────┬──────────────┘
-               │                                      ▼
-               │                         ┌──────────────────────────┐
-               │                         │ foliokey-ffi (UniFFI 桥) │
-               │                         └────────────┬─────────────┘
-               └───────────────────┬──────────────────┘
-                                   ▼
-            ┌─────────────────────────────────────────────┐
-            │        foliokey-core (Rust 共享内核)        │
-            │  Aegis 加解密 · OTP · 目录树 · 局域网同步   │
-            └─────────────────────────────────────────────┘
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-zh-light.svg" />
+    <img alt="FolioKey 架构图" src="./docs/assets/architecture-zh-light.svg" width="100%" />
+  </picture>
+</p>
 
 ```text
 FolioKey/

@@ -50,22 +50,13 @@
 
 ## Architecture
 
-```text
-┌────────────────────────────┐          ┌────────────────────────────┐
-│ Windows Desktop (Tauri v2) │ E2EE LAN │ Android (Jetpack Compose)  │
-│ React UI · DPAPI · TCP Host│◄────────►│ CameraX · Keystore · Sync  │
-└──────────────┬─────────────┘  Signal  └─────────────┬──────────────┘
-               │                                      ▼
-               │                         ┌──────────────────────────┐
-               │                         │  foliokey-ffi (UniFFI)   │
-               │                         └────────────┬─────────────┘
-               └───────────────────┬──────────────────┘
-                                   ▼
-            ┌─────────────────────────────────────────────┐
-            │      foliokey-core (Shared Rust Core)       │
-            │   Aegis Crypto · OTP · Folders · LAN Sync   │
-            └─────────────────────────────────────────────┘
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-en-light.svg" />
+    <img alt="FolioKey Architecture" src="./docs/assets/architecture-en-light.svg" width="100%" />
+  </picture>
+</p>
 
 ```text
 FolioKey/
