@@ -13,6 +13,7 @@
   </p>
   <p>
     <a href="#core-highlights">Highlights</a> ·
+    <a href="#screenshots">Screenshots</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#security--cryptography-overview">Security</a> ·
     <a href="#download">Download</a> ·
@@ -25,6 +26,10 @@
 
 > [!WARNING]
 > **`v0.3.0` is the first public release** (earlier `v0.1.0-core` and `v0.2.0` milestones were private development snapshots never publicly distributed). FolioKey has **not yet undergone an independent third-party security audit** — always retain an independent encrypted backup before importing or migrating critical 2FA accounts.
+
+<p align="center">
+  <img src="./docs/assets/preview-hero.png" alt="FolioKey Windows light/dark desktop and Android client preview" width="100%" />
+</p>
 
 ---
 
@@ -41,6 +46,22 @@
 - **Desktop & Mobile Privacy Controls**:
   - **Windows (Tauri v2 + React)**: Optional DPAPI quick unlock, clipboard writes flagged against `Win+V` history/cloud sync/monitors with sequence-checked auto-clear, native Win32 DWM light/dark titlebar synchronization, CSS-composited countdown rings, and drag-and-drop card/folder reordering.
   - **Android (Jetpack Compose + Material 3)**: Purely offline CameraX + ZXing QR scanner, Class 3 strong biometric quick unlock bound to Android Keystore / StrongBox, `FLAG_SECURE` enabled by default, and system cloud/device backup disabled (`allowBackup="false"`).
+
+---
+
+## Screenshots
+
+### End-to-End Encrypted LAN Sync (Windows ↔ Android)
+
+<p align="center">
+  <img src="./docs/assets/preview-lan-sync.png" alt="FolioKey Windows and Android end-to-end encrypted LAN sync preview" width="100%" />
+</p>
+
+### Android Multi-Density & Multi-Column Vault Views
+
+<p align="center">
+  <img src="./docs/assets/preview-android-layouts.png" alt="FolioKey Android multi-density and multi-column vault layout preview" width="100%" />
+</p>
 
 ---
 

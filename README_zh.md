@@ -13,6 +13,7 @@
   </p>
   <p>
     <a href="#核心亮点">核心亮点</a> ·
+    <a href="#实机预览">实机预览</a> ·
     <a href="#monorepo-架构">架构</a> ·
     <a href="#安全设计与密码学概览">安全设计</a> ·
     <a href="#下载与安装">下载与安装</a> ·
@@ -25,6 +26,10 @@
 
 > [!WARNING]
 > **`v0.3.0` 为首个公开发布版本**（此前的 `v0.1.0-core` 与 `v0.2.0` 为未公开发行的私有开发阶段里程碑）。FolioKey **尚未经过独立第三方安全审计**，导入或迁移重要 2FA 密钥前，请务必保留独立的加密备份。
+
+<p align="center">
+  <img src="./docs/assets/preview-hero.png" alt="FolioKey Windows 明暗双主题桌面端与 Android 原生客户端实机预览" width="100%" />
+</p>
 
 ---
 
@@ -41,6 +46,22 @@
 - **跨端系统级隐私防护与交互**：
   - **Windows（Tauri v2 + React）**：可选 Windows DPAPI 快捷解锁、屏蔽 `Win+V` 历史/云同步/监听的序列号校验定时清空剪贴板、原生 Win32 DWM 标题栏主题同步、纯 CSS 合成倒计时环及卡片/目录拖拽排序。
   - **Android（Jetpack Compose + Material 3）**：纯离线 CameraX + ZXing 扫码、Class 3 强生物识别绑定 Keystore / StrongBox 快捷解锁、默认开启 `FLAG_SECURE` 防截屏并彻底禁止系统云备份（`allowBackup="false"`）。
+
+---
+
+## 实机预览
+
+### Windows ↔ Android 局域网端到端加密同步
+
+<p align="center">
+  <img src="./docs/assets/preview-lan-sync.png" alt="FolioKey Windows 与 Android 局域网端到端加密同步实机预览" width="100%" />
+</p>
+
+### Android 多密度与多列自适应视图
+
+<p align="center">
+  <img src="./docs/assets/preview-android-layouts.png" alt="FolioKey Android 多密度与多列自适应布局实机预览" width="100%" />
+</p>
 
 ---
 
