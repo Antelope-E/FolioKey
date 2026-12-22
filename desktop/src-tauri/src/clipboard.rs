@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
@@ -40,18 +39,21 @@ impl ClipboardState {
 
         if clear_after_secs > 0 {
             let inner_ref = Arc::clone(&self.inner);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(clear_after_secs));
-                let Ok(mut guard) = inner_ref.lock() else {
-                    return;
-                };
-                if guard.generation != my_gen || guard.last_seq == 0 {
-                    return;
-                }
-                let seq = guard.last_seq;
-                if win_clip::clear_if_seq_matches(seq) {
-                    guard.last_seq = 0;
-                }
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(clear_after_secs)).await;
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let Ok(mut guard) = inner_ref.lock() else {
+                        return;
+                    };
+                    if guard.generation != my_gen || guard.last_seq == 0 {
+                        return;
+                    }
+                    let seq = guard.last_seq;
+                    if win_clip::clear_if_seq_matches(seq) {
+                        guard.last_seq = 0;
+                    }
+                })
+                .await;
             });
         }
 

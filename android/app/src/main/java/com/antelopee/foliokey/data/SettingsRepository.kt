@@ -2,22 +2,37 @@ package com.antelopee.foliokey.data
 
 import android.content.Context
 import android.os.Build
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 import java.util.UUID
 
-private val Context.settingsDataStore by preferencesDataStore(name = "foliokey_settings")
+private val Context.settingsDataStore by preferencesDataStore(
+    name = "foliokey_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 class SettingsRepository(private val context: Context) {
 
-    val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+    private val safeData: Flow<Preferences> = context.settingsDataStore.data.catch { err ->
+        if (err is IOException) {
+            emit(emptyPreferences())
+        } else {
+            throw err
+        }
+    }
+
+    val settingsFlow: Flow<AppSettings> = safeData.map { prefs ->
         AppSettings(
             deviceId = prefs[KEY_DEVICE_ID].orEmpty(),
             localDeviceName = prefs[KEY_DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: defaultLocalDeviceName(),
@@ -38,7 +53,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun ensureDeviceId(upgradeBareUuidIfAllowed: Boolean = false): String {
-        val existing = context.settingsDataStore.data.first()[KEY_DEVICE_ID]?.trim()
+        val existing = safeData.first()[KEY_DEVICE_ID]?.trim()
         if (!existing.isNullOrBlank()) {
             if (
                 upgradeBareUuidIfAllowed &&
@@ -53,7 +68,7 @@ class SettingsRepository(private val context: Context) {
                             prefs[KEY_DEVICE_ID] = upgraded
                         }
                     }
-                    return context.settingsDataStore.data.first()[KEY_DEVICE_ID]?.trim()
+                    return safeData.first()[KEY_DEVICE_ID]?.trim()
                         ?.takeIf { it.isNotBlank() } ?: upgraded
                 }
             }
@@ -66,12 +81,12 @@ class SettingsRepository(private val context: Context) {
                 prefs[KEY_DEVICE_ID] = generated
             }
         }
-        return context.settingsDataStore.data.first()[KEY_DEVICE_ID]?.trim()
+        return safeData.first()[KEY_DEVICE_ID]?.trim()
             ?.takeIf { it.isNotBlank() } ?: generated
     }
 
     suspend fun ensureLocalDeviceName(): String {
-        val existing = context.settingsDataStore.data.first()[KEY_DEVICE_NAME]
+        val existing = safeData.first()[KEY_DEVICE_NAME]
         if (!existing.isNullOrBlank()) {
             return existing
         }
@@ -82,7 +97,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[KEY_DEVICE_NAME] = fallback
             }
         }
-        return context.settingsDataStore.data.first()[KEY_DEVICE_NAME] ?: fallback
+        return safeData.first()[KEY_DEVICE_NAME] ?: fallback
     }
 
     suspend fun setLocalDeviceName(name: String) {

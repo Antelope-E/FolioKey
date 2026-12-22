@@ -25,6 +25,7 @@ import {
   updateSettings,
 } from "./api";
 import { EntryModal } from "./components/EntryModal";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   FolderActionModal,
   type FolderDialogState,
@@ -705,7 +706,7 @@ export function App() {
   const uniquePeriods = useMemo(() => {
     const set = new Set<number>();
     for (const entry of entries) {
-      const kind = entry.entry_type.trim().toLowerCase();
+      const kind = (entry.entry_type ?? "").trim().toLowerCase();
       if (kind === "totp" || kind === "steam") {
         const period = entry.period && entry.period > 0 ? entry.period : 30;
         set.add(period);
@@ -768,13 +769,18 @@ export function App() {
         let changed = false;
         const nextMap: Record<string, DesktopOtpSnapshot> = { ...prev };
         for (const [uuid, snap] of Object.entries(prev)) {
+          const res = snap?.result;
           if (
-            "Ok" in snap.result &&
-            "Totp" in snap.result.Ok &&
+            typeof res === "object" &&
+            res !== null &&
+            "Ok" in res &&
+            typeof res.Ok === "object" &&
+            res.Ok !== null &&
+            "Totp" in res.Ok &&
             snap.next_code &&
-            rolledPeriods.has(Math.max(1, snap.result.Ok.Totp.period))
+            rolledPeriods.has(Math.max(1, res.Ok.Totp.period))
           ) {
-            const p = Math.max(1, snap.result.Ok.Totp.period);
+            const p = Math.max(1, res.Ok.Totp.period);
             nextMap[uuid] = {
               ...snap,
               result: {
@@ -900,7 +906,10 @@ export function App() {
   const searchIndexMap = useMemo(() => {
     const map = new Map<string, EntrySearchIndex>();
     for (const entry of entries) {
-      map.set(entry.uuid, buildEntrySearchIndex(entry.issuer, entry.name));
+      map.set(
+        entry.uuid,
+        buildEntrySearchIndex(entry.issuer ?? "", entry.name ?? "")
+      );
     }
     return map;
   }, [entries]);
@@ -1367,7 +1376,12 @@ export function App() {
               ? selectedUuid
               : filteredEntries[0].uuid;
           const snap = otpMapRef.current[targetUuid];
-          if (snap && "Ok" in snap.result) {
+          if (
+            snap &&
+            typeof snap.result === "object" &&
+            snap.result !== null &&
+            "Ok" in snap.result
+          ) {
             e.preventDefault();
             void handleCopyOtp(targetUuid, false);
           }
@@ -1419,7 +1433,12 @@ export function App() {
 
       if (e.key === "Enter" && selectedUuid) {
         const snap = otpMapRef.current[selectedUuid];
-        if (snap && "Ok" in snap.result) {
+        if (
+          snap &&
+          typeof snap.result === "object" &&
+          snap.result !== null &&
+          "Ok" in snap.result
+        ) {
           e.preventDefault();
           void handleCopyOtp(selectedUuid, false);
         }
@@ -1530,53 +1549,69 @@ export function App() {
           className="flex-1 overflow-y-auto overflow-x-hidden"
           onClick={() => setSelectedUuid(null)}
         >
-          <OtpCardGrid
-            entries={filteredEntries}
-            otpMap={otpMap}
-            groupNameByUuid={groupNameByUuid}
-            gridColumns={settings.grid_columns}
-            cardDensity={settings.card_density}
-            sortMode={settings.sort_mode}
-            nextOtpMode={settings.next_otp_mode}
-            nextOtpThresholdSecs={settings.next_otp_threshold_secs}
-            globalHidden={globalHidden}
-            revealedUuids={revealedUuids}
-            selectedUuid={selectedUuid}
-            copiedUuid={copiedUuid}
-            searchQuery={searchQuery}
-            syncEpoch={syncEpoch}
-            onReorderVisible={handleReorderVisible}
-            onCopy={handleCopyOtp}
-            onToggleFavorite={handleToggleFavorite}
-            onToggleReveal={handleToggleReveal}
-            onExportQr={handleExportQr}
-            onEdit={handleEditEntry}
-            onDelete={handleDeleteEntryPrompt}
-            onAdvanceHotp={handleAdvanceHotp}
-            onAddEntry={handleOpenAddEntry}
-          />
+          <ErrorBoundary
+            mode="local"
+            title="账号列表"
+            onReset={() => void loadWorkspace(false)}
+          >
+            <OtpCardGrid
+              entries={filteredEntries}
+              otpMap={otpMap}
+              groupNameByUuid={groupNameByUuid}
+              gridColumns={settings.grid_columns}
+              cardDensity={settings.card_density}
+              sortMode={settings.sort_mode}
+              nextOtpMode={settings.next_otp_mode}
+              nextOtpThresholdSecs={settings.next_otp_threshold_secs}
+              globalHidden={globalHidden}
+              revealedUuids={revealedUuids}
+              selectedUuid={selectedUuid}
+              copiedUuid={copiedUuid}
+              searchQuery={searchQuery}
+              syncEpoch={syncEpoch}
+              onReorderVisible={handleReorderVisible}
+              onCopy={handleCopyOtp}
+              onToggleFavorite={handleToggleFavorite}
+              onToggleReveal={handleToggleReveal}
+              onExportQr={handleExportQr}
+              onEdit={handleEditEntry}
+              onDelete={handleDeleteEntryPrompt}
+              onAdvanceHotp={handleAdvanceHotp}
+              onAddEntry={handleOpenAddEntry}
+            />
+          </ErrorBoundary>
         </div>
       </main>
 
       {entryModal.open && (
-        <EntryModal
-          editUuid={entryModal.editUuid}
-          folderTree={sortedFolderTree}
-          defaultFolderPath={
-            activeFilter.kind === "folder" ? activeFilter.path : null
-          }
-          remoteConflict={entryModalConflict}
-          onDismissConflict={() => setEntryModalConflict(null)}
+        <ErrorBoundary
+          mode="local"
+          title="编辑认证条目"
+          resetKey={entryModal.editUuid ?? "new"}
           onClose={() => {
             setEntryModalConflict(null);
             setEntryModal({ open: false, editUuid: null });
           }}
-          onSaved={() => {
-            void loadWorkspace(false);
-            void loadStatus();
-          }}
-          onToast={pushToast}
-        />
+        >
+          <EntryModal
+            editUuid={entryModal.editUuid}
+            folderTree={sortedFolderTree}
+            defaultFolderPath={
+              activeFilter.kind === "folder" ? activeFilter.path : null
+            }
+            remoteConflict={entryModalConflict}
+            onDismissConflict={() => setEntryModalConflict(null)}
+            onClose={() => {
+              setEntryModalConflict(null);
+              setEntryModal({ open: false, editUuid: null });
+            }}
+            onSaved={() => {
+              void loadWorkspace(false);
+              void loadStatus();
+            }}
+            onToast={pushToast}
+          />
+        </ErrorBoundary>
       )}
 
       {importExportMode && (
@@ -1592,33 +1627,50 @@ export function App() {
       )}
 
       {settingsOpen && (
-        <SettingsModal
-          vaultStatus={vaultStatus}
-          settings={settings}
-          saveState={settingsSaveState}
-          initialTab={settingsInitialTab}
-          syncStatus={syncStatus}
-          trustedPeers={trustedPeers}
-          lastPairedEvent={lastPairedEvent}
-          lastSyncedEvent={lastSyncedEvent}
-          isShortcutRecording={isShortcutRecording}
+        <ErrorBoundary
+          mode="local"
+          title="设置"
+          resetKey={settingsInitialTab}
           onClose={() => {
             setIsShortcutRecording(false);
             setSettingsOpen(false);
           }}
-          onPatchSettings={patchSettings}
-          onRefreshSyncState={refreshSyncState}
-          onStatusChanged={() => void loadStatus()}
-          onShortcutRecordingChange={setIsShortcutRecording}
-          onToast={pushToast}
-        />
+        >
+          <SettingsModal
+            vaultStatus={vaultStatus}
+            settings={settings}
+            saveState={settingsSaveState}
+            initialTab={settingsInitialTab}
+            syncStatus={syncStatus}
+            trustedPeers={trustedPeers}
+            lastPairedEvent={lastPairedEvent}
+            lastSyncedEvent={lastSyncedEvent}
+            isShortcutRecording={isShortcutRecording}
+            onClose={() => {
+              setIsShortcutRecording(false);
+              setSettingsOpen(false);
+            }}
+            onPatchSettings={patchSettings}
+            onRefreshSyncState={refreshSyncState}
+            onStatusChanged={() => void loadStatus()}
+            onShortcutRecordingChange={setIsShortcutRecording}
+            onToast={pushToast}
+          />
+        </ErrorBoundary>
       )}
 
       {qrExportEntry && (
-        <QrExportModal
-          entry={qrExportEntry}
+        <ErrorBoundary
+          mode="local"
+          title="离线迁移二维码"
+          resetKey={qrExportEntry.uuid}
           onClose={() => setQrExportEntry(null)}
-        />
+        >
+          <QrExportModal
+            entry={qrExportEntry}
+            onClose={() => setQrExportEntry(null)}
+          />
+        </ErrorBoundary>
       )}
 
       {folderDialog && (

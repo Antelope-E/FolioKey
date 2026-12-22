@@ -5,14 +5,18 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.util.Log
 import com.antelopee.foliokey.ffi.FfiException
 import com.antelopee.foliokey.ffi.FfiSignalClient
 import com.antelopee.foliokey.ffi.FfiSignalEvent
 import com.antelopee.foliokey.security.SyncPeerRepository
 import com.antelopee.foliokey.security.TrustedPeerUiModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +68,14 @@ class SyncPresenceManager(
 
     private val stateLock = Any()
 
+    private val cleanupExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val loopExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            Log.w(TAG, "Presence loop uncaught: ${throwable.javaClass.simpleName}")
+        }
+    }
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + cleanupExceptionHandler)
+
     @Volatile
     private var running: Boolean = false
     private var targetPeerIds: Set<String> = emptySet()
@@ -110,7 +122,7 @@ class SyncPresenceManager(
                 if (peerId !in peerJobs) {
                     val ch = Channel<Unit>(Channel.CONFLATED)
                     resetChannels[peerId] = ch
-                    peerJobs[peerId] = scope.launch(Dispatchers.IO) {
+                    peerJobs[peerId] = scope.launch(Dispatchers.IO + loopExceptionHandler) {
                         runPeerLoop(peerId, ch)
                     }
                 }
@@ -118,10 +130,7 @@ class SyncPresenceManager(
             publishConnectedPeersLocked()
         }
 
-        for (client in clientsToDisconnect) {
-            runCatching { client.disconnect() }
-            runCatching { client.close() }
-        }
+        closeClientsAsync(clientsToDisconnect)
         for (job in jobsToCancel) {
             job.cancel()
         }
@@ -166,15 +175,22 @@ class SyncPresenceManager(
         if (callbackToUnregister != null) {
             runCatching { connectivityManager?.unregisterNetworkCallback(callbackToUnregister) }
         }
-        for (client in clientsToDisconnect) {
-            runCatching { client.disconnect() }
-            runCatching { client.close() }
-        }
+        closeClientsAsync(clientsToDisconnect)
         for (job in jobsToCancel) {
             job.cancel()
         }
         for (ch in channelsToClose) {
             ch.close()
+        }
+    }
+
+    private fun closeClientsAsync(clients: List<FfiSignalClient>) {
+        if (clients.isEmpty()) return
+        cleanupScope.launch {
+            for (client in clients) {
+                runCatching { client.disconnect() }
+                runCatching { client.close() }
+            }
         }
     }
 
@@ -229,114 +245,121 @@ class SyncPresenceManager(
         var backoffIndex = 0
 
         while (coroutineContext.isActive && running) {
-            val stillTargeted = synchronized(stateLock) {
-                running && peerDeviceId in targetPeerIds
-            }
-            if (!stillTargeted) return
-
-            while (resetChannel.tryReceive().isSuccess) {
-                // Drain coalesced wakeups before initiating a fresh connection attempt.
-            }
-
-            val localId = runCatching { resolveLocalDeviceId() }.getOrNull()?.trim().orEmpty()
-            if (localId.isEmpty()) return
-
-            // Phase 1: Zero-mDNS direct connection using cached endpoint.
-            var attempt = connectWithCachedEndpoint(peerDeviceId, localId)
-
-            // Phase 2: Bounded 4s single-shot mDNS fallback ONLY when direct connect cannot reach host.
-            if ((attempt is ConnectAttemptResult.NetworkFailed || attempt is ConnectAttemptResult.EndpointMissing) &&
-                running &&
-                coroutineContext.isActive
-            ) {
-                val savedHosts = (attempt as? ConnectAttemptResult.NetworkFailed)?.savedHosts.orEmpty()
-                val discovered = lanDiscoveryManager.discoverPeerOnce(
-                    targetPeerDeviceId = peerDeviceId,
-                    timeoutMs = MDNS_FALLBACK_TIMEOUT_MS,
-                )
-                if (discovered != null && running && coroutineContext.isActive) {
-                    val mergedHosts = (listOf(discovered.host) + savedHosts)
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .distinct()
-                        .take(MAX_HOSTS_PER_CONNECT)
-                    syncPeerRepository.updatePeerEndpoint(
-                        peerDeviceId = peerDeviceId,
-                        hosts = mergedHosts,
-                        port = discovered.port,
-                    )
-                    attempt = connectWithExplicitEndpoint(
-                        peerDeviceId = peerDeviceId,
-                        localId = localId,
-                        hosts = mergedHosts,
-                        port = discovered.port,
-                    )
+            try {
+                val stillTargeted = synchronized(stateLock) {
+                    running && peerDeviceId in targetPeerIds
                 }
-            }
+                if (!stillTargeted) return
 
-            if (attempt is ConnectAttemptResult.Connected) {
-                backoffIndex = 0
                 while (resetChannel.tryReceive().isSuccess) {
-                    // Discard triggers accumulated while connecting.
+                    // Drain coalesced wakeups before initiating a fresh connection attempt.
                 }
 
-                val client = attempt.client
-                val registered = synchronized(stateLock) {
-                    if (running && peerDeviceId in targetPeerIds) {
-                        activeClients[peerDeviceId] = client
-                        publishConnectedPeersLocked()
-                        true
-                    } else {
-                        false
+                val localId = runCatching { resolveLocalDeviceId() }.getOrNull()?.trim().orEmpty()
+                if (localId.isEmpty()) return
+
+                // Phase 1: Zero-mDNS direct connection using cached endpoint.
+                var attempt = connectWithCachedEndpoint(peerDeviceId, localId)
+
+                // Phase 2: Bounded 4s single-shot mDNS fallback ONLY when direct connect cannot reach host.
+                if ((attempt is ConnectAttemptResult.NetworkFailed || attempt is ConnectAttemptResult.EndpointMissing) &&
+                    running &&
+                    coroutineContext.isActive
+                ) {
+                    val savedHosts = (attempt as? ConnectAttemptResult.NetworkFailed)?.savedHosts.orEmpty()
+                    val discovered = lanDiscoveryManager.discoverPeerOnce(
+                        targetPeerDeviceId = peerDeviceId,
+                        timeoutMs = MDNS_FALLBACK_TIMEOUT_MS,
+                    )
+                    if (discovered != null && running && coroutineContext.isActive) {
+                        val mergedHosts = (listOf(discovered.host) + savedHosts)
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                            .take(MAX_HOSTS_PER_CONNECT)
+                        syncPeerRepository.updatePeerEndpoint(
+                            peerDeviceId = peerDeviceId,
+                            hosts = mergedHosts,
+                            port = discovered.port,
+                        )
+                        attempt = connectWithExplicitEndpoint(
+                            peerDeviceId = peerDeviceId,
+                            localId = localId,
+                            hosts = mergedHosts,
+                            port = discovered.port,
+                        )
                     }
                 }
-                if (!registered) {
-                    runCatching { client.disconnect() }
-                    runCatching { client.close() }
-                    return
-                }
 
-                try {
-                    while (coroutineContext.isActive && running) {
-                        val event = client.nextEvent(HEARTBEAT_INTERVAL_MS)
-                        when (event) {
-                            is FfiSignalEvent.SyncTrigger -> {
-                                onSyncTrigger(
-                                    peerDeviceId,
-                                    event.triggerId,
-                                    event.reason,
-                                    event.triggeredAtUnix,
-                                )
-                            }
+                if (attempt is ConnectAttemptResult.Connected) {
+                    backoffIndex = 0
+                    while (resetChannel.tryReceive().isSuccess) {
+                        // Discard triggers accumulated while connecting.
+                    }
 
-                            FfiSignalEvent.HeartbeatAck -> continue
-                            FfiSignalEvent.Closed -> break
+                    val client = attempt.client
+                    val registered = synchronized(stateLock) {
+                        if (running && peerDeviceId in targetPeerIds) {
+                            activeClients[peerDeviceId] = client
+                            publishConnectedPeersLocked()
+                            true
+                        } else {
+                            false
                         }
                     }
-                } catch (_: Throwable) {
-                    // Closed, timed out, or network dropped; fall through to clean disconnect + backoff.
-                } finally {
-                    synchronized(stateLock) {
-                        activeClients.remove(peerDeviceId, client)
-                        publishConnectedPeersLocked()
-                    }
-                    runCatching { client.disconnect() }
-                    runCatching { client.close() }
-                }
-
-                if (!running || !coroutineContext.isActive) return
-            } else {
-                when (attempt) {
-                    ConnectAttemptResult.PeerRemoved -> return
-                    ConnectAttemptResult.AuthOrFatalFailure -> {
-                        backoffIndex = BACKOFF_MS.lastIndex
+                    if (!registered) {
+                        closeClientsAsync(listOf(client))
+                        return
                     }
 
-                    is ConnectAttemptResult.NetworkFailed,
-                    ConnectAttemptResult.EndpointMissing,
-                    ConnectAttemptResult.TemporaryRejected,
-                    is ConnectAttemptResult.Connected -> Unit
+                    try {
+                        while (coroutineContext.isActive && running) {
+                            val event = client.nextEvent(HEARTBEAT_INTERVAL_MS)
+                            when (event) {
+                                is FfiSignalEvent.SyncTrigger -> {
+                                    onSyncTrigger(
+                                        peerDeviceId,
+                                        event.triggerId,
+                                        event.reason,
+                                        event.triggeredAtUnix,
+                                    )
+                                }
+
+                                FfiSignalEvent.HeartbeatAck -> continue
+                                FfiSignalEvent.Closed -> break
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Closed, timed out, or network dropped; fall through to clean disconnect + backoff.
+                    } finally {
+                        synchronized(stateLock) {
+                            activeClients.remove(peerDeviceId, client)
+                            publishConnectedPeersLocked()
+                        }
+                        runCatching { client.disconnect() }
+                        runCatching { client.close() }
+                    }
+
+                    if (!running || !coroutineContext.isActive) return
+                } else {
+                    when (attempt) {
+                        ConnectAttemptResult.PeerRemoved -> return
+                        ConnectAttemptResult.AuthOrFatalFailure -> {
+                            backoffIndex = BACKOFF_MS.lastIndex
+                        }
+
+                        is ConnectAttemptResult.NetworkFailed,
+                        ConnectAttemptResult.EndpointMissing,
+                        ConnectAttemptResult.TemporaryRejected,
+                        is ConnectAttemptResult.Connected -> Unit
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Presence iteration error: ${t.javaClass.simpleName}")
             }
 
             if (!running || !coroutineContext.isActive) return
@@ -359,7 +382,7 @@ class SyncPresenceManager(
     private fun connectWithCachedEndpoint(
         peerDeviceId: String,
         localId: String,
-    ): ConnectAttemptResult {
+    ): ConnectAttemptResult = try {
         val result = syncPeerRepository.withPeerLinkKey(peerDeviceId) { peer, linkKey ->
             try {
                 val hosts = peer.lastHosts.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_HOSTS_PER_CONNECT)
@@ -379,7 +402,11 @@ class SyncPresenceManager(
                 Arrays.fill(linkKey, 0.toByte())
             }
         }
-        return result ?: ConnectAttemptResult.PeerRemoved
+        result ?: ConnectAttemptResult.PeerRemoved
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        ConnectAttemptResult.NetworkFailed(emptyList())
     }
 
     private fun connectWithExplicitEndpoint(
@@ -387,7 +414,7 @@ class SyncPresenceManager(
         localId: String,
         hosts: List<String>,
         port: Int,
-    ): ConnectAttemptResult {
+    ): ConnectAttemptResult = try {
         val result = syncPeerRepository.withPeerLinkKey(peerDeviceId) { peer, linkKey ->
             try {
                 if (hosts.isEmpty() || port !in 1..65535) {
@@ -406,7 +433,11 @@ class SyncPresenceManager(
                 Arrays.fill(linkKey, 0.toByte())
             }
         }
-        return result ?: ConnectAttemptResult.PeerRemoved
+        result ?: ConnectAttemptResult.PeerRemoved
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        ConnectAttemptResult.NetworkFailed(hosts)
     }
 
     private fun connectClientInternal(
@@ -449,6 +480,7 @@ class SyncPresenceManager(
         (System.currentTimeMillis() / 1_000L).coerceAtLeast(0L).toULong()
 
     companion object {
+        private const val TAG = "SyncPresenceManager"
         private val HEARTBEAT_INTERVAL_MS: UInt = 25_000u
         private const val MDNS_FALLBACK_TIMEOUT_MS = 4_000L
         private const val MAX_HOSTS_PER_CONNECT = 5

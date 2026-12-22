@@ -14,9 +14,9 @@ use foliokey_core::{
     server_accept_sync, server_handle_pair_init, HandshakeErrorBody, OtpInfo, OtpSecret,
     PairInitMessage, PairingPayload, SyncAckPayload, SyncFrameType, SyncInitMessage,
     SyncSnapshotEnvelope, SyncTriggerPayload, VaultEntry, VaultSession,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT,
-    MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT,
-    SYNC_KEY_LEN, SYNC_PROTOCOL_VERSION,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_SIGNAL_FRAME_BYTES,
+    MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT, MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT,
+    MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_KEY_LEN, SYNC_PROTOCOL_VERSION,
 };
 use foliokey_ffi::storage::backups_dir_path;
 use foliokey_ffi::{
@@ -1038,4 +1038,108 @@ fn signal_client_e2e_trigger_heartbeat_and_fast_disconnect() {
     );
     let _ = done_tx.send(());
     srv2.join().expect("srv2 join");
+}
+
+#[test]
+fn signal_client_rejects_oversized_frame_header_over_64kib() {
+    let base_now = current_unix();
+    let link_key = [0x6Du8; SYNC_KEY_LEN];
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind signal limit");
+    let port = listener.local_addr().expect("addr").port();
+
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut header = [0u8; HANDSHAKE_HEADER_LEN];
+        stream.read_exact(&mut header).expect("read header");
+        let (kind, len) = decode_handshake_header(header).expect("decode header");
+        assert_eq!(kind, MSG_SIGNAL_INIT);
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect("read body");
+        let init: SyncInitMessage = serde_json::from_slice(&body).expect("parse init");
+        let (accept, _cipher) = server_accept_signal(
+            &init,
+            &link_key,
+            "pc-limit",
+            base_now,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .expect("accept signal");
+        write_server_handshake(&mut stream, MSG_SIGNAL_ACCEPT, &accept);
+
+        // Send a malformed frame header claiming MAX_SIGNAL_FRAME_BYTES + 1 bytes.
+        let oversized = (MAX_SIGNAL_FRAME_BYTES as u32 + 1).to_be_bytes();
+        stream.write_all(&oversized).expect("write oversized header");
+        stream.flush().expect("flush");
+    });
+
+    let client = FfiSignalClient::connect(
+        vec!["127.0.0.1".to_owned()],
+        port,
+        "phone-limit".to_owned(),
+        "pc-limit".to_owned(),
+        link_key.to_vec(),
+        base_now,
+    )
+    .expect("connect signal");
+
+    let err = client.next_event(1_000).expect_err("must reject >64KiB signal frame");
+    assert!(matches!(err, FfiError::ProtocolError { .. }), "unexpected err: {err:?}");
+    srv.join().expect("srv join");
+}
+
+#[test]
+fn ffi_vault_import_and_open_deduplicate_entry_uuids() {
+    use std::collections::HashSet;
+
+    let temp = TempDirGuard::new("dup_uuid_ffi");
+    let data_dir = temp.path_str();
+    let dup_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let dup_json = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "header": { "slots": null, "params": null },
+        "db": {
+            "version": 3,
+            "groups": [],
+            "entries": [
+                {
+                    "type": "totp",
+                    "uuid": dup_uuid,
+                    "name": "entry-first",
+                    "issuer": "DupSvc",
+                    "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA1", "digits": 6, "period": 30 }
+                },
+                {
+                    "type": "totp",
+                    "uuid": dup_uuid,
+                    "name": "entry-second",
+                    "issuer": "DupSvc",
+                    "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA1", "digits": 6, "period": 30 }
+                }
+            ]
+        }
+    }))
+    .expect("serialize dup json");
+
+    fs::write(temp.path.join("vault.aegis.json"), &dup_json).expect("write vault");
+    let opened = FolioKeySession::open_vault(
+        data_dir.clone(),
+        "AnyPass!123".to_owned(),
+        "android-dup".to_owned(),
+    )
+    .expect("open dup vault");
+    let opened_entries = opened.list_entries().expect("list opened");
+    assert_eq!(opened_entries.len(), 2);
+    assert_eq!(opened_entries[0].uuid, dup_uuid);
+    let opened_ids: HashSet<&str> = opened_entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(opened_ids.len(), 2);
+
+    let imp = opened
+        .import_aegis_json(dup_json, None, false)
+        .expect("import dup vault");
+    assert_eq!(imp.skipped, 1);
+    assert_eq!(imp.imported, 1);
+    let after_entries = opened.list_entries().expect("list after import");
+    assert_eq!(after_entries.len(), 3);
+    let after_ids: HashSet<&str> = after_entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(after_ids.len(), 3);
 }

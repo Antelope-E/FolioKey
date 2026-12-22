@@ -6,6 +6,8 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,8 +24,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
@@ -60,7 +65,26 @@ class LanDiscoveryManager(context: Context) {
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var activeExecutor: ExecutorService? = null
+    private var discoveryGeneration: Long = 0L
+    private val nsdThreadPool = ThreadPoolExecutor(
+        0,
+        1,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { runnable ->
+            Thread(runnable, "FolioKey-Nsd").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.DiscardPolicy(),
+    )
+    private val safeNsdExecutor = Executor { command ->
+        runCatching {
+            if (!nsdThreadPool.isShutdown) {
+                nsdThreadPool.execute(command)
+            }
+        }
+    }
+    private val legacyExceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private var legacyScope: CoroutineScope? = null
     private var legacyResolveChannel: Channel<NsdServiceInfo>? = null
     private var legacyWorkerJob: Job? = null
@@ -134,22 +158,28 @@ class LanDiscoveryManager(context: Context) {
         discoveredByServiceName.clear()
         publishDiscoveredLocked()
 
-        val executor = Executors.newSingleThreadExecutor()
-        activeExecutor = executor
+        discoveryGeneration += 1L
+        val generation = discoveryGeneration
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val job = SupervisorJob()
-            val scope = CoroutineScope(job + Dispatchers.IO)
+            val scope = CoroutineScope(job + Dispatchers.IO + legacyExceptionHandler)
             val channel = Channel<NsdServiceInfo>(Channel.UNLIMITED)
             legacyScope = scope
             legacyResolveChannel = channel
             legacyWorkerJob = scope.launch {
                 for (pending in channel) {
-                    val resolved = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                        resolveOneLegacy(manager, pending)
+                    val resolved = try {
+                        withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                            resolveOneLegacy(manager, pending)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
                     }
                     if (resolved != null) {
-                        handleResolvedService(resolved)
+                        runCatching { handleResolvedService(resolved) }
                     }
                 }
             }
@@ -166,11 +196,12 @@ class LanDiscoveryManager(context: Context) {
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (!matchesServiceType(serviceInfo.serviceType)) return
-                val currentExecutor = synchronized(stateLock) {
-                    if (discoveryListener === this) activeExecutor else null
-                } ?: return
+                val isCurrent = synchronized(stateLock) {
+                    discoveryListener === this && discoveryGeneration == generation
+                }
+                if (!isCurrent) return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    registerApi34InfoCallback(manager, currentExecutor, serviceInfo)
+                    registerApi34InfoCallback(manager, safeNsdExecutor, serviceInfo, generation)
                 } else {
                     legacyResolveChannel?.trySend(serviceInfo)
                 }
@@ -231,6 +262,7 @@ class LanDiscoveryManager(context: Context) {
         val manager = nsdManager
         val listener = discoveryListener
         discoveryListener = null
+        discoveryGeneration += 1L
         _isScanning.value = false
 
         if (manager != null && listener != null) {
@@ -252,9 +284,8 @@ class LanDiscoveryManager(context: Context) {
         legacyWorkerJob = null
         legacyScope = null
 
-        activeExecutor?.shutdownNow()
-        activeExecutor = null
-
+        // Keep reusable 0-core-thread safe executor alive so late API 34+ unregister callbacks
+        // dispatched on Binder threads never trigger RejectedExecutionException.
         discoveredByServiceName.clear()
         publishDiscoveredLocked()
 
@@ -272,37 +303,40 @@ class LanDiscoveryManager(context: Context) {
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private fun registerApi34InfoCallback(
         manager: NsdManager,
-        executor: ExecutorService,
+        executor: Executor,
         serviceInfo: NsdServiceInfo,
+        generation: Long,
     ) {
         val key = serviceInfo.serviceName ?: return
         unregisterApi34InfoCallback(manager, key)
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                api34Callbacks.remove(key)
+                api34Callbacks.remove(key, this)
             }
 
             override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
-                handleResolvedService(updatedInfo)
+                val active = synchronized(stateLock) { discoveryGeneration == generation }
+                if (!active) return
+                runCatching { handleResolvedService(updatedInfo) }
             }
 
             override fun onServiceLost() {
                 synchronized(stateLock) {
-                    if (discoveredByServiceName.remove(key) != null) {
+                    if (discoveryGeneration == generation && discoveredByServiceName.remove(key) != null) {
                         publishDiscoveredLocked()
                     }
                 }
             }
 
             override fun onServiceInfoCallbackUnregistered() {
-                api34Callbacks.remove(key)
+                api34Callbacks.remove(key, this)
             }
         }
         api34Callbacks[key] = callback
         try {
             manager.registerServiceInfoCallback(serviceInfo, executor, callback)
         } catch (_: Throwable) {
-            api34Callbacks.remove(key)
+            api34Callbacks.remove(key, callback)
         }
     }
 

@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use foliokey_core::{
     client_build_pair_init, client_build_signal_init, client_build_sync_init,
     client_finish_pairing, client_finish_signal_handshake, client_finish_sync_handshake,
-    decode_handshake_header, encode_handshake_frame, read_frame_body_len, HandshakeErrorBody,
-    PairResponseMessage, PairingPayload, SyncAcceptMessage, SyncAckPayload, SyncChannelCipher,
-    SyncChannelReceiver, SyncChannelSender, SyncFrameType, SyncSnapshotEnvelope,
-    SyncTriggerPayload, DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MSG_HANDSHAKE_ERROR,
-    MSG_PAIR_INIT, MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT,
-    MSG_SYNC_INIT, SYNC_KEY_LEN,
+    decode_handshake_header, encode_handshake_frame, read_frame_body_len,
+    read_signal_frame_body_len, HandshakeErrorBody, PairResponseMessage, PairingPayload,
+    SyncAcceptMessage, SyncAckPayload, SyncChannelCipher, SyncChannelReceiver, SyncChannelSender,
+    SyncFrameType, SyncSnapshotEnvelope, SyncTriggerPayload, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    HANDSHAKE_HEADER_LEN, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT, MSG_PAIR_RESPONSE,
+    MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_KEY_LEN,
 };
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -21,6 +21,7 @@ use crate::types::{FfiError, FfiPairedPeerResult, FfiSignalEvent};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNAL_BYE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const SIGNAL_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 25_000;
 #[cfg(windows)]
@@ -451,7 +452,7 @@ impl SignalConnection {
             {
                 return Ok(FfiSignalEvent::Closed);
             }
-            let body_len = read_frame_body_len(len_prefix)?;
+            let body_len = read_signal_frame_body_len(len_prefix)?;
             let mut body = Zeroizing::new(vec![0u8; body_len]);
             if !self.read_exact_interruptible(&mut recv_guard, &mut body, heartbeat_interval)? {
                 return Ok(FfiSignalEvent::Closed);
@@ -547,13 +548,15 @@ impl SignalConnection {
         Ok(true)
     }
 
-    /// Marks the connection closed, sends `Bye` via the uncontended `sender` mutex, and immediately
-    /// shuts down the TCP socket so any thread blocked in `next_event` wakes up cleanly.
+    /// Marks the connection closed, best-effort sends `Bye` without blocking on lock contention
+    /// (using a 100ms write timeout), and immediately shuts down the TCP socket so any thread
+    /// blocked in `next_event` wakes up cleanly.
     pub fn disconnect(&self) {
         let was_closed = self.closed.swap(true, Ordering::SeqCst);
         if !was_closed {
-            if let Ok(mut guard) = self.sender.lock() {
+            if let Ok(mut guard) = self.sender.try_lock() {
                 let SignalSendState { stream, cipher, .. } = &mut *guard;
+                let _ = stream.set_write_timeout(Some(SIGNAL_BYE_WRITE_TIMEOUT));
                 let _ = write_encrypted_sender_frame(stream, cipher, SyncFrameType::Bye, &[]);
             }
             let _ = self.shutdown_stream.shutdown(Shutdown::Both);

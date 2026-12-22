@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
@@ -249,59 +249,98 @@ fn get_or_create_group(
     uuid
 }
 
-fn normalize_vault_db(db: &mut VaultDb) {
-    if db.version >= AEGIS_DB_VERSION {
-        return;
-    }
-
-    let had_no_groups = db.groups.is_empty();
-    let mut name_to_uuid: HashMap<String, String> = HashMap::new();
-    for group in &db.groups {
-        name_to_uuid
-            .entry(group.name.clone())
-            .or_insert_with(|| group.uuid.clone());
-    }
+/// Ensures every entry in `db.entries` has a non-empty, strictly unique UUID.
+///
+/// Preserves the first occurrence of each valid UUID verbatim and reassigns a fresh UUID v4
+/// to subsequent duplicates or blank UUIDs without dropping any entry. Returns `true` if any
+/// entry UUID was modified.
+pub(crate) fn deduplicate_entry_uuids(db: &mut VaultDb) -> bool {
+    let mut reserved: HashSet<String> = db
+        .entries
+        .iter()
+        .map(|entry| entry.uuid.trim())
+        .filter(|uuid| !uuid.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(db.entries.len());
+    let mut changed = false;
 
     for entry in &mut db.entries {
-        if had_no_groups && !entry.groups.is_empty() {
-            let legacy_groups = std::mem::take(&mut entry.groups);
-            for raw_ref in legacy_groups {
-                let trimmed = raw_ref.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let target_uuid = if Uuid::parse_str(trimmed).is_ok() {
-                    trimmed.to_owned()
-                } else {
-                    get_or_create_group(&mut db.groups, &mut name_to_uuid, trimmed)
-                };
-                if !entry.groups.contains(&target_uuid) {
-                    entry.groups.push(target_uuid);
-                }
+        let trimmed = entry.uuid.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            if trimmed.len() != entry.uuid.len() {
+                entry.uuid = trimmed.to_owned();
+                changed = true;
             }
+            continue;
         }
 
-        if let Some(legacy_group_val) = entry.extra.remove("group") {
-            match legacy_group_val {
-                serde_json::Value::String(group_name) => {
-                    let trimmed = group_name.trim();
-                    if !trimmed.is_empty() {
-                        let group_uuid =
-                            get_or_create_group(&mut db.groups, &mut name_to_uuid, trimmed);
-                        if !entry.groups.contains(&group_uuid) {
-                            entry.groups.push(group_uuid);
-                        }
-                    }
-                }
-                serde_json::Value::Null => {}
-                other => {
-                    entry.extra.insert("group".to_owned(), other);
-                }
-            }
+        let mut fresh = Uuid::new_v4().to_string();
+        while reserved.contains(&fresh) {
+            fresh = Uuid::new_v4().to_string();
         }
+        reserved.insert(fresh.clone());
+        seen.insert(fresh.clone());
+        entry.uuid = fresh;
+        changed = true;
     }
 
-    db.version = AEGIS_DB_VERSION;
+    changed
+}
+
+fn normalize_vault_db(db: &mut VaultDb) {
+    if db.version < AEGIS_DB_VERSION {
+        let had_no_groups = db.groups.is_empty();
+        let mut name_to_uuid: HashMap<String, String> = HashMap::new();
+        for group in &db.groups {
+            name_to_uuid
+                .entry(group.name.clone())
+                .or_insert_with(|| group.uuid.clone());
+        }
+
+        for entry in &mut db.entries {
+            if had_no_groups && !entry.groups.is_empty() {
+                let legacy_groups = std::mem::take(&mut entry.groups);
+                for raw_ref in legacy_groups {
+                    let trimmed = raw_ref.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let target_uuid = if Uuid::parse_str(trimmed).is_ok() {
+                        trimmed.to_owned()
+                    } else {
+                        get_or_create_group(&mut db.groups, &mut name_to_uuid, trimmed)
+                    };
+                    if !entry.groups.contains(&target_uuid) {
+                        entry.groups.push(target_uuid);
+                    }
+                }
+            }
+
+            if let Some(legacy_group_val) = entry.extra.remove("group") {
+                match legacy_group_val {
+                    serde_json::Value::String(group_name) => {
+                        let trimmed = group_name.trim();
+                        if !trimmed.is_empty() {
+                            let group_uuid =
+                                get_or_create_group(&mut db.groups, &mut name_to_uuid, trimmed);
+                            if !entry.groups.contains(&group_uuid) {
+                                entry.groups.push(group_uuid);
+                            }
+                        }
+                    }
+                    serde_json::Value::Null => {}
+                    other => {
+                        entry.extra.insert("group".to_owned(), other);
+                    }
+                }
+            }
+        }
+
+        db.version = AEGIS_DB_VERSION;
+    }
+
+    let _ = deduplicate_entry_uuids(db);
 }
 
 /// Checks whether a serialized Aegis Vault v1 JSON document has an encrypted `db` payload

@@ -5,6 +5,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 
 /**
  * Helper around AndroidX BiometricPrompt bound strictly to BIOMETRIC_STRONG hardware authenticators.
@@ -28,44 +29,56 @@ object BiometricHelper {
         onError: (String) -> Unit,
         onCancelled: () -> Unit,
     ) {
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onSuccess(result.cryptoObject)
-                }
+        if (activity.isFinishing ||
+            activity.isDestroyed ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            onError("当前页面状态不可用，请重试")
+            return
+        }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    if (
-                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                        errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                        errorCode == BiometricPrompt.ERROR_CANCELED
-                    ) {
-                        onCancelled()
-                    } else {
-                        onError(errString.toString())
+        try {
+            val executor = ContextCompat.getMainExecutor(activity)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        onSuccess(result.cryptoObject)
                     }
-                }
 
-                override fun onAuthenticationFailed() {
-                    // System prompt stays open and gives the user feedback on retry.
-                }
-            },
-        )
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (
+                            errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                            errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_CANCELED
+                        ) {
+                            onCancelled()
+                        } else {
+                            onError(errString.toString())
+                        }
+                    }
 
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .setSubtitle(subtitle)
-            .setNegativeButtonText(negativeButtonText)
-            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
-            .build()
+                    override fun onAuthenticationFailed() {
+                        // System prompt stays open and gives the user feedback on retry.
+                    }
+                },
+            )
 
-        if (cryptoObject != null) {
-            prompt.authenticate(promptInfo, cryptoObject)
-        } else {
-            prompt.authenticate(promptInfo)
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setNegativeButtonText(negativeButtonText)
+                .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+                .build()
+
+            if (cryptoObject != null) {
+                prompt.authenticate(promptInfo, cryptoObject)
+            } else {
+                prompt.authenticate(promptInfo)
+            }
+        } catch (_: Throwable) {
+            onError("无法唤起系统生物识别，请改用主密码或重试")
         }
     }
 }

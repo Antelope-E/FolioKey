@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,7 +23,7 @@ class SecureClipboard(
     private val scope: CoroutineScope,
 ) {
     private val clipboardManager =
-        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
     private var clearJob: Job? = null
     private var lastWrittenLabel: String? = null
@@ -31,6 +32,7 @@ class SecureClipboard(
     private var clearDeferredInBackground: Boolean = false
 
     fun copySensitive(label: String, text: String, clearAfterSecs: Int) {
+        val cm = clipboardManager ?: return
         clearJob?.cancel()
         val clip = ClipData.newPlainText(label, text).apply {
             description.extras = PersistableBundle().apply {
@@ -41,17 +43,31 @@ class SecureClipboard(
                 }
             }
         }
-        clipboardManager.setPrimaryClip(clip)
+        try {
+            cm.setPrimaryClip(clip)
+        } catch (_: RuntimeException) {
+            return
+        }
 
         lastWrittenLabel = label
-        lastWrittenTimestamp = clipboardManager.primaryClipDescription?.timestamp ?: -1L
+        lastWrittenTimestamp = try {
+            cm.primaryClipDescription?.timestamp ?: -1L
+        } catch (_: RuntimeException) {
+            -1L
+        }
 
         if (clearAfterSecs > 0) {
             pendingClearAtElapsed = SystemClock.elapsedRealtime() + clearAfterSecs * 1_000L
             clearDeferredInBackground = false
             clearJob = scope.launch {
-                delay(clearAfterSecs * 1_000L)
-                clearIfOwned()
+                try {
+                    delay(clearAfterSecs * 1_000L)
+                    clearIfOwned()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: RuntimeException) {
+                    clearDeferredInBackground = true
+                }
             }
         } else {
             pendingClearAtElapsed = 0L
@@ -78,10 +94,11 @@ class SecureClipboard(
     }
 
     private fun clearIfOwned() {
+        val cm = clipboardManager ?: return
         val expectedLabel = lastWrittenLabel ?: return
         val currentDesc = try {
-            clipboardManager.primaryClipDescription
-        } catch (_: SecurityException) {
+            cm.primaryClipDescription
+        } catch (_: RuntimeException) {
             clearDeferredInBackground = true
             return
         }
@@ -101,12 +118,12 @@ class SecureClipboard(
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                clipboardManager.clearPrimaryClip()
+                cm.clearPrimaryClip()
             } else {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("", ""))
+                cm.setPrimaryClip(ClipData.newPlainText("", ""))
             }
             resetTracking()
-        } catch (_: SecurityException) {
+        } catch (_: RuntimeException) {
             clearDeferredInBackground = true
         }
     }

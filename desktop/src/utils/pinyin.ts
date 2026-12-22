@@ -81,10 +81,16 @@ const POLYPHONE_OVERRIDES: Record<string, string> = {
   人: "r",
 };
 
-const zhCollator =
-  typeof Intl !== "undefined"
-    ? new Intl.Collator("zh-Hans-CN", { sensitivity: "base" })
-    : null;
+const zhCollator: Intl.Collator | null = (() => {
+  if (typeof Intl === "undefined" || typeof Intl.Collator !== "function") {
+    return null;
+  }
+  try {
+    return new Intl.Collator("zh-Hans-CN", { sensitivity: "base" });
+  } catch {
+    return null;
+  }
+})();
 
 const charInitialCache = new Map<string, string>();
 
@@ -127,7 +133,7 @@ export function getCharPinyinInitial(ch: string): string {
 
 export function extractPinyinInitials(text: string): string {
   let out = "";
-  for (const ch of text) {
+  for (const ch of text ?? "") {
     out += getCharPinyinInitial(ch);
   }
   return out;
@@ -144,10 +150,12 @@ export function buildEntrySearchIndex(
   issuer: string,
   name: string
 ): EntrySearchIndex {
-  const issuerInitials = extractPinyinInitials(issuer);
-  const nameInitials = extractPinyinInitials(name);
+  const safeIssuer = issuer ?? "";
+  const safeName = name ?? "";
+  const issuerInitials = extractPinyinInitials(safeIssuer);
+  const nameInitials = extractPinyinInitials(safeName);
   return {
-    combinedLower: `${issuer} ${name}`.toLowerCase(),
+    combinedLower: `${safeIssuer} ${safeName}`.toLowerCase(),
     issuerInitials,
     nameInitials,
     combinedInitials: `${issuerInitials}${nameInitials}`,

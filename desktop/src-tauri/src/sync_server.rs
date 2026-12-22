@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foliokey_core::{
-    decode_handshake_header, encode_handshake_frame, read_frame_body_len, server_accept_signal,
-    server_accept_sync, server_handle_pair_init, CoreError, HandshakeErrorBody, PairInitMessage,
-    PairingPayload, SyncAcceptMessage, SyncAckPayload, SyncChannelCipher, SyncChannelReceiver,
-    SyncChannelSender, SyncFrameType, SyncInitMessage, SyncSnapshotEnvelope, SyncTriggerPayload,
-    VaultSession, DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_PAIRING_HOSTS,
+    decode_handshake_header, encode_handshake_frame, read_frame_body_len,
+    read_signal_frame_body_len, server_accept_signal, server_accept_sync, server_handle_pair_init,
+    CoreError, HandshakeErrorBody, PairInitMessage, PairingPayload, SyncAcceptMessage,
+    SyncAckPayload, SyncChannelCipher, SyncChannelReceiver, SyncChannelSender, SyncFrameType,
+    SyncInitMessage, SyncSnapshotEnvelope, SyncTriggerPayload, VaultSession,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_PAIRING_HOSTS, MAX_SIGNAL_FRAME_BYTES,
     MAX_SYNC_FRAME_BYTES, MDNS_SERVICE_TYPE, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT,
     MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT,
     SYNC_KEY_LEN, SYNC_PROTOCOL_VERSION,
@@ -514,17 +515,17 @@ pub async fn read_encrypted_sync_frame_with_timeout<R: AsyncRead + Unpin>(
     let mut len_prefix = [0u8; 4];
     tokio::time::timeout(timeout, reader.read_exact(&mut len_prefix))
         .await
-        .map_err(|_| AppError::Io("同步帧头读取超时".to_owned()))??;
-    let body_len = read_frame_body_len(len_prefix)?;
-    if body_len > MAX_SYNC_FRAME_BYTES {
+        .map_err(|_| AppError::Io("信令帧头读取超时".to_owned()))??;
+    let body_len = read_signal_frame_body_len(len_prefix)?;
+    if body_len > MAX_SIGNAL_FRAME_BYTES {
         return Err(AppError::InvalidInput(format!(
-            "同步帧长度 {body_len} 超过上限 {MAX_SYNC_FRAME_BYTES}"
+            "信令帧长度 {body_len} 超过上限 {MAX_SIGNAL_FRAME_BYTES}"
         )));
     }
     let mut body = Zeroizing::new(vec![0u8; body_len]);
     tokio::time::timeout(timeout, reader.read_exact(&mut body))
         .await
-        .map_err(|_| AppError::Io("同步帧正文读取超时".to_owned()))??;
+        .map_err(|_| AppError::Io("信令帧正文读取超时".to_owned()))??;
     Ok(receiver.open_frame(&body)?)
 }
 
@@ -2488,6 +2489,32 @@ mod tests {
             drop(s2);
             let _ = stop_sync_server(&backend, sink).await?;
             let _ = fs::remove_dir_all(&temp_dir);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn signal_frame_reader_rejects_oversized_length_above_64_kib() -> AppResult<()> {
+        run_async_test(async {
+            let key = [0x42u8; SYNC_KEY_LEN];
+            let ts = now_unix();
+            let (init, _hs) = client_build_signal_init(&key, "mob-test", "srv-test", ts)?;
+            let (_accept, cipher) = server_accept_signal(
+                &init,
+                &key,
+                "srv-test",
+                ts,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            )?;
+            let (_tx, mut rx) = cipher.into_split();
+            let oversized = u32::try_from(MAX_SIGNAL_FRAME_BYTES + 1)
+                .map_err(|_| AppError::InvalidInput("overflow".to_owned()))?
+                .to_be_bytes();
+            let mut cursor = std::io::Cursor::new(oversized.to_vec());
+            let err =
+                read_encrypted_sync_frame_with_timeout(&mut cursor, &mut rx, Duration::from_secs(1))
+                    .await;
+            assert!(err.is_err());
             Ok(())
         })
     }

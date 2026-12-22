@@ -273,7 +273,11 @@ private fun FolioKeyAppRoot(
     fun requestCameraPermission() {
         cameraPermissionRequested = true
         viewModel.armExternalExemption()
-        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        try {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } catch (_: Throwable) {
+            viewModel.showToastMessage("无法发起相机权限请求，请在系统设置中开启", isError = true)
+        }
     }
 
     fun openAppPermissionSettings() {

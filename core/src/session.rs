@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::crypto::{decrypt_aegis_vault, encrypt_aegis_vault};
+use crate::crypto::{decrypt_aegis_vault, deduplicate_entry_uuids, encrypt_aegis_vault};
 use crate::error::{CoreError, Result};
 use crate::folder::{
     build_folder_tree, build_folder_tree_with_options, FolderTree, FolderTreeOptions,
@@ -153,12 +153,13 @@ impl VaultSession {
     /// bootstrapping or reconciliation initializes/updates metadata for existing items,
     /// `is_meta_dirty()` returns `true` while `is_vault_dirty()` remains `false`.
     pub fn open(
-        db: VaultDb,
+        mut db: VaultDb,
         meta: Option<SyncMeta>,
         device_id: impl Into<String>,
         now_unix: u64,
     ) -> Self {
         let device_id = device_id.into();
+        let uuids_reassigned = deduplicate_entry_uuids(&mut db);
         let (sync_meta, meta_dirty) = match meta {
             Some(mut existing) => {
                 existing.device_id = device_id.clone();
@@ -174,7 +175,7 @@ impl VaultSession {
         Self {
             db,
             meta: sync_meta,
-            vault_dirty: false,
+            vault_dirty: uuids_reassigned,
             meta_dirty,
             device_id,
         }

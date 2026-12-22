@@ -1325,29 +1325,37 @@ pub async fn update_settings(
             })?)
         };
 
-        let gs = app.global_shortcut();
-        let _ = gs.unregister_all();
+        if !crate::is_global_shortcut_ready(&app) {
+            if parsed_new_shortcut.is_some() {
+                return Err(AppError::Shortcut(
+                    "全局快捷键插件未就绪，无法注册快捷键，请重启应用后重试".to_owned(),
+                ));
+            }
+        } else {
+            let gs = app.global_shortcut();
+            let _ = gs.unregister_all();
 
-        if let Some(parsed) = parsed_new_shortcut {
-            if let Err(err) = gs.register(parsed) {
-                if !previous.global_shortcut.is_empty() {
-                    if let Ok(prev_parsed) = previous.global_shortcut.parse::<Shortcut>() {
-                        if let Err(rollback_err) = gs.register(prev_parsed) {
-                            state.set_shortcut_warning(Some(format!(
-                                "新快捷键 \"{}\" 注册失败，且恢复原快捷键 \"{}\" 也失败: {rollback_err}",
-                                next.global_shortcut, previous.global_shortcut
-                            )));
+            if let Some(parsed) = parsed_new_shortcut {
+                if let Err(err) = gs.register(parsed) {
+                    if !previous.global_shortcut.is_empty() {
+                        if let Ok(prev_parsed) = previous.global_shortcut.parse::<Shortcut>() {
+                            if let Err(rollback_err) = gs.register(prev_parsed) {
+                                state.set_shortcut_warning(Some(format!(
+                                    "新快捷键 \"{}\" 注册失败，且恢复原快捷键 \"{}\" 也失败: {rollback_err}",
+                                    next.global_shortcut, previous.global_shortcut
+                                )));
+                            }
                         }
                     }
+                    let msg = format!(
+                        "全局快捷键 \"{}\" 注册失败（可能已被其他程序占用）: {err}",
+                        next.global_shortcut
+                    );
+                    return Err(AppError::Shortcut(msg));
                 }
-                let msg = format!(
-                    "全局快捷键 \"{}\" 注册失败（可能已被其他程序占用）: {err}",
-                    next.global_shortcut
-                );
-                return Err(AppError::Shortcut(msg));
             }
+            state.set_shortcut_warning(None);
         }
-        state.set_shortcut_warning(None);
     }
 
     let theme_changed = previous.theme_mode != next.theme_mode;

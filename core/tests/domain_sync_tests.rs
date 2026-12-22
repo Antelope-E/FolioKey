@@ -1020,3 +1020,53 @@ fn sync_ordering_lww_merge_append_rename_delete_and_v1_compat() {
     sess_a.delete_entry("e1", 340).unwrap();
     assert_eq!(sess_a.get_entry_order(), vec!["e_a".to_owned(), "e_b".to_owned(), "e2".to_owned()]);
 }
+
+#[test]
+fn vault_session_open_and_import_deduplicate_entry_uuids() {
+    use std::collections::HashSet;
+
+    let dup_uuid = "11111111-1111-4111-8111-111111111111";
+    let db = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: Vec::new(),
+        entries: vec![
+            make_totp_entry(dup_uuid, "first", "Svc", vec![]),
+            make_totp_entry(dup_uuid, "second-dup", "Svc", vec![]),
+            make_totp_entry("", "blank", "Svc", vec![]),
+        ],
+        extra: BTreeMap::new(),
+    };
+
+    let mut sess = VaultSession::open(db, None, "dev-open", 100);
+    assert!(sess.is_vault_dirty());
+    assert!(sess.is_meta_dirty());
+    assert_eq!(sess.db().entries.len(), 3);
+    assert_eq!(sess.db().entries[0].uuid, dup_uuid);
+    assert_eq!(sess.db().entries[0].name, "first");
+    let open_ids: HashSet<&str> = sess.db().entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(open_ids.len(), 3);
+    assert!(sess
+        .db()
+        .entries
+        .iter()
+        .all(|e| uuid::Uuid::parse_str(&e.uuid).is_ok()));
+
+    // Importing an encrypted Aegis vault containing duplicate entry UUIDs keeps all entries.
+    let incoming_dup = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: Vec::new(),
+        entries: vec![
+            make_totp_entry("22222222-2222-4222-8222-222222222222", "imp-1", "Imp", vec![]),
+            make_totp_entry("22222222-2222-4222-8222-222222222222", "imp-2", "Imp", vec![]),
+        ],
+        extra: BTreeMap::new(),
+    };
+    let enc_incoming = encrypt_aegis_vault(&incoming_dup, "imp-pw").unwrap();
+    let summary = sess
+        .import_aegis_vault(&enc_incoming, "imp-pw", ImportConflictPolicy::SkipExisting, 200)
+        .unwrap();
+    assert_eq!(summary.added, 2);
+    assert_eq!(sess.db().entries.len(), 5);
+    let all_ids: HashSet<&str> = sess.db().entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(all_ids.len(), 5);
+}

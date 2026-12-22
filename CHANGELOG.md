@@ -4,6 +4,13 @@ All notable changes to FolioKey are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-22
+
+### Fixed
+- **Core & FFI**: Changed LAN signaling disconnection to non-blocking immediate shutdown to avoid blocking calling threads when backgrounding or closing half-open connections; automatically deduplicated and normalized duplicate or blank entry UUIDs on vault load and import; enforced a dedicated 64 KiB frame size limit on LAN signaling control channels.
+- **Android**: Fixed LAN sync teardown vs. vault-lock races, Android 14+ LAN discovery shutdown races, and crashes from uncaught exceptions during CameraX QR frame analysis; added uncaught exception handling for global coroutines and automatic recovery from corrupted preferences storage; hardened biometric prompt lifecycle checks, safe clipboard exception handling, and avatar color indexing bounds, plus strictly redacted local crash logging (no exception messages or sensitive data).
+- **Windows**: Fixed host crashes when global shortcut plugin registration degrades or is unavailable; replaced raw thread spawning for delayed clipboard clearing and added a 3-second shutdown timeout when stopping local services on exit; added root-level and modal-level frontend error boundaries (with one-click safe vault lock recovery), null/runtime environment guards, and strictly redacted local crash logging.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed

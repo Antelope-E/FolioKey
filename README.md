@@ -4,7 +4,7 @@
   <p><strong>Offline-first, Aegis-compatible cross-platform 2FA authenticator for Windows &amp; Android with end-to-end encrypted LAN sync</strong></p>
   <p><strong>English</strong> | <a href="./README_zh.md">简体中文</a></p>
   <p>
-    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.1-2563EB?style=flat-square" alt="Version v0.3.1" /></a>
+    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.2-2563EB?style=flat-square" alt="Version v0.3.2" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-D97706?style=flat-square" alt="License: GPL-3.0-only" /></a>
     <a href="#architecture"><img src="https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI-DE5833?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
     <a href="#2-windows-desktop-tauri-v2"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" /></a>
@@ -192,7 +192,8 @@ cd android
 | `v0.1.0-core` | Shared Rust Aegis crypto, OTP engine, folder tree, version-vector merge & zeroized in-memory vault session | Private pre-release |
 | `v0.2.0` | Windows Tauri v2 desktop app, DPAPI quick unlock, protected clipboard & responsive UI | Private pre-release |
 | `v0.3.0` | Windows E2EE LAN host, Android Jetpack Compose client, reverse LAN signaling & order/favorite sync | First public release |
-| `v0.3.1` | Desktop countdown bar layout fix & unified cross-platform privacy toggle state machine | **Current** |
+| `v0.3.1` | Desktop countdown bar layout fix & unified cross-platform privacy toggle state machine | Released |
+| `v0.3.2` | Cross-platform crash/ANR hardening, duplicate UUID normalization, error boundaries & redacted crash logs | **Current** |
 | `v0.4.x` | Revocable quick-unlock tokens with periodic master-password re-verification, optional custom vault path & offline keyfile hardening | Planned |
 
 See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes.

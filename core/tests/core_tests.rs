@@ -881,3 +881,82 @@ fn folder_tree_dedup_and_case_insensitive_merge() {
     assert_eq!(cloud.children.len(), 1);
     assert_eq!(cloud.children[0].full_path, "Dev/Cloud/AWS");
 }
+
+#[test]
+fn decrypt_aegis_vault_deduplicates_duplicate_entry_uuids() {
+    use std::collections::HashSet;
+
+    let dup_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let unique_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    // Plaintext DB v3 containing duplicate UUID, blank UUID, and a later unique UUID.
+    let plaintext_json = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": { "slots": null, "params": null },
+        "db": {
+            "version": 3,
+            "groups": [],
+            "entries": [
+                {
+                    "type": "totp",
+                    "uuid": dup_uuid,
+                    "name": "first-entry",
+                    "issuer": "Svc",
+                    "info": { "secret": RFC_SHA1_BASE32_SECRET, "algo": "SHA1", "digits": 6, "period": 30 }
+                },
+                {
+                    "type": "totp",
+                    "uuid": dup_uuid,
+                    "name": "second-dup-entry",
+                    "issuer": "Svc",
+                    "info": { "secret": RFC_SHA1_BASE32_SECRET, "algo": "SHA1", "digits": 6, "period": 30 }
+                },
+                {
+                    "type": "totp",
+                    "uuid": "   ",
+                    "name": "blank-uuid-entry",
+                    "issuer": "Svc",
+                    "info": { "secret": RFC_SHA1_BASE32_SECRET, "algo": "SHA1", "digits": 6, "period": 30 }
+                },
+                {
+                    "type": "totp",
+                    "uuid": unique_uuid,
+                    "name": "later-unique-entry",
+                    "issuer": "Svc",
+                    "info": { "secret": RFC_SHA1_BASE32_SECRET, "algo": "SHA1", "digits": 6, "period": 30 }
+                }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let db_plain = decrypt_aegis_vault(&plaintext_json, "").unwrap();
+    assert_eq!(db_plain.entries.len(), 4);
+    assert_eq!(db_plain.entries[0].uuid, dup_uuid);
+    assert_eq!(db_plain.entries[0].name, "first-entry");
+    assert_eq!(db_plain.entries[3].uuid, unique_uuid);
+    assert_ne!(db_plain.entries[1].uuid, dup_uuid);
+    assert!(uuid::Uuid::parse_str(&db_plain.entries[1].uuid).is_ok());
+    assert!(uuid::Uuid::parse_str(&db_plain.entries[2].uuid).is_ok());
+    let plain_ids: HashSet<&str> = db_plain.entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(plain_ids.len(), 4);
+
+    // Encrypted DB v3 round-trip with duplicate entry UUIDs.
+    let dup_db = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: Vec::new(),
+        entries: vec![
+            make_dummy_entry(dup_uuid, vec![]),
+            make_dummy_entry(dup_uuid, vec![]),
+            make_dummy_entry(unique_uuid, vec![]),
+        ],
+        extra: BTreeMap::new(),
+    };
+    let enc = encrypt_aegis_vault(&dup_db, "dup-test-pw").unwrap();
+    let dec = decrypt_aegis_vault(&enc, "dup-test-pw").unwrap();
+    assert_eq!(dec.entries.len(), 3);
+    assert_eq!(dec.entries[0].uuid, dup_uuid);
+    assert_eq!(dec.entries[2].uuid, unique_uuid);
+    let enc_ids: HashSet<&str> = dec.entries.iter().map(|e| e.uuid.as_str()).collect();
+    assert_eq!(enc_ids.len(), 3);
+}

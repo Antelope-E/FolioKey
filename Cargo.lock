@@ -1296,7 +1296,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "foliokey-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "foliokey-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "foliokey-core",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "foliokey-ffi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "foliokey-core",

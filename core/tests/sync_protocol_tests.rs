@@ -11,14 +11,15 @@ use foliokey_core::{
     client_build_pair_init, client_build_signal_init, client_build_sync_init,
     client_finish_pairing, client_finish_signal_handshake, client_finish_sync_handshake,
     decode_handshake_header, encode_handshake_frame, hkdf_sha256_expand, hkdf_sha256_extract,
-    read_frame_body_len, server_accept_signal, server_accept_sync, server_handle_pair_init,
-    CoreError, HandshakeErrorBody, OtpInfo, OtpOutput, OtpSecret, PairGrantPayload,
-    PairResponseMessage, PairingPayload, SyncAckPayload, SyncFrameType, SyncMeta,
-    SyncSnapshotEnvelope, SyncTriggerPayload, VaultDb, VaultEntry, VaultSession,
+    read_frame_body_len, read_signal_frame_body_len, server_accept_signal, server_accept_sync,
+    server_handle_pair_init, CoreError, HandshakeErrorBody, OtpInfo, OtpOutput, OtpSecret,
+    PairGrantPayload, PairResponseMessage, PairingPayload, SyncAckPayload, SyncFrameType,
+    SyncMeta, SyncSnapshotEnvelope, SyncTriggerPayload, VaultDb, VaultEntry, VaultSession,
     DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_DEVICE_FIELD_LEN,
-    MAX_HANDSHAKE_FRAME_BYTES, MAX_HOST_LEN, MAX_PAIRING_HOSTS, MAX_SYNC_FRAME_BYTES,
-    MDNS_SERVICE_TYPE, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT, MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT,
-    MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_PROTOCOL_VERSION,
+    MAX_HANDSHAKE_FRAME_BYTES, MAX_HOST_LEN, MAX_PAIRING_HOSTS, MAX_SIGNAL_FRAME_BYTES,
+    MAX_SYNC_FRAME_BYTES, MDNS_SERVICE_TYPE, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT,
+    MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT,
+    SYNC_PROTOCOL_VERSION,
 };
 
 const TEST_SECRET_A: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -946,4 +947,52 @@ fn signal_handshake_domain_separation_blocks_cross_protocol_replay() {
     let bye_wire = client_sig_cipher.seal_frame(SyncFrameType::Bye, &[]).unwrap();
     let (ft, _) = server_sig_cipher.open_frame(&bye_wire[4..]).unwrap();
     assert_eq!(ft, SyncFrameType::Bye);
+}
+
+#[test]
+fn signal_frame_body_len_enforces_64kib_limit() {
+    assert_eq!(MAX_SIGNAL_FRAME_BYTES, 64 * 1024);
+
+    // Signal frame accepts minimum (25B) and exact upper bound (64 KiB).
+    assert_eq!(read_signal_frame_body_len(25u32.to_be_bytes()).unwrap(), 25);
+    assert_eq!(
+        read_signal_frame_body_len((MAX_SIGNAL_FRAME_BYTES as u32).to_be_bytes()).unwrap(),
+        MAX_SIGNAL_FRAME_BYTES
+    );
+
+    // Below minimum rejected.
+    assert!(matches!(
+        read_signal_frame_body_len(24u32.to_be_bytes()),
+        Err(CoreError::CorruptedCiphertext(_))
+    ));
+
+    // Above 64 KiB (including 16 MiB) rejected with MAX_SIGNAL_FRAME_BYTES.
+    let over_signal = (MAX_SIGNAL_FRAME_BYTES + 1) as u32;
+    assert!(matches!(
+        read_signal_frame_body_len(over_signal.to_be_bytes()),
+        Err(CoreError::SyncFrameTooLarge {
+            size,
+            max
+        }) if size == MAX_SIGNAL_FRAME_BYTES + 1 && max == MAX_SIGNAL_FRAME_BYTES
+    ));
+    assert!(matches!(
+        read_signal_frame_body_len((MAX_SYNC_FRAME_BYTES as u32).to_be_bytes()),
+        Err(CoreError::SyncFrameTooLarge {
+            size,
+            max
+        }) if size == MAX_SYNC_FRAME_BYTES && max == MAX_SIGNAL_FRAME_BYTES
+    ));
+
+    // Data sync frame keeps 16 MiB limit unchanged.
+    assert_eq!(
+        read_frame_body_len((MAX_SYNC_FRAME_BYTES as u32).to_be_bytes()).unwrap(),
+        MAX_SYNC_FRAME_BYTES
+    );
+    assert!(matches!(
+        read_frame_body_len(((MAX_SYNC_FRAME_BYTES + 1) as u32).to_be_bytes()),
+        Err(CoreError::SyncFrameTooLarge {
+            size,
+            max
+        }) if size == MAX_SYNC_FRAME_BYTES + 1 && max == MAX_SYNC_FRAME_BYTES
+    ));
 }

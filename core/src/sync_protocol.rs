@@ -26,6 +26,9 @@ pub const MDNS_SERVICE_TYPE: &str = "_foliokey-sync._tcp.local.";
 /// Maximum permitted length (16 MiB) of a single sync frame body or snapshot envelope.
 pub const MAX_SYNC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum permitted length (64 KiB) of a single Route A signal control frame body.
+pub const MAX_SIGNAL_FRAME_BYTES: usize = 64 * 1024;
+
 /// Maximum permitted JSON payload size (64 KiB) for plaintext handshake control frames.
 pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
 
@@ -424,13 +427,13 @@ impl TryFrom<u8> for SyncFrameType {
     }
 }
 
-/// Validates a 4-byte big-endian wire frame body length against [`MAX_SYNC_FRAME_BYTES`].
-pub fn read_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
+/// Validates a 4-byte big-endian wire frame body length against an explicit `max_bytes` upper bound.
+pub fn read_frame_body_len_with_limit(len_prefix: [u8; 4], max_bytes: usize) -> Result<usize> {
     let len = u32::from_be_bytes(len_prefix) as usize;
-    if len > MAX_SYNC_FRAME_BYTES {
+    if len > max_bytes {
         return Err(CoreError::SyncFrameTooLarge {
             size: len,
-            max: MAX_SYNC_FRAME_BYTES,
+            max: max_bytes,
         });
     }
     if len < MIN_FRAME_BODY_LEN {
@@ -439,6 +442,16 @@ pub fn read_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
         )));
     }
     Ok(len)
+}
+
+/// Validates a 4-byte big-endian wire frame body length against [`MAX_SYNC_FRAME_BYTES`].
+pub fn read_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
+    read_frame_body_len_with_limit(len_prefix, MAX_SYNC_FRAME_BYTES)
+}
+
+/// Validates a 4-byte big-endian Route A signal control frame body length against [`MAX_SIGNAL_FRAME_BYTES`].
+pub fn read_signal_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
+    read_frame_body_len_with_limit(len_prefix, MAX_SIGNAL_FRAME_BYTES)
 }
 
 /// Full snapshot payload exchanged over an authenticated [`SyncChannelCipher`].

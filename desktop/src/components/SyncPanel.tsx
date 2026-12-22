@@ -541,13 +541,13 @@ export function SyncPanel({
   }
 
   const running = Boolean(syncStatus?.running);
-  const primaryHost = syncStatus?.hosts[0] ?? null;
+  const hostList = Array.isArray(syncStatus?.hosts) ? syncStatus.hosts : [];
+  const primaryHost = hostList[0] ?? null;
   const primaryAddr =
     running && primaryHost && syncStatus?.port
       ? `${primaryHost}:${syncStatus.port}`
       : null;
-  const extraHosts =
-    syncStatus && syncStatus.hosts.length > 1 ? syncStatus.hosts.slice(1) : [];
+  const extraHosts = hostList.length > 1 ? hostList.slice(1) : [];
 
   const needsServerRestart =
     running &&
@@ -753,7 +753,7 @@ export function SyncPanel({
                   剩余 {remainingSecs}s
                 </span>
                 <span className="font-mono tabular-nums text-inkMuted">
-                  {pairingMeta.hosts[0]}:{pairingMeta.port}
+                  {pairingMeta.hosts?.[0] ?? "—"}:{pairingMeta.port}
                 </span>
               </div>
 

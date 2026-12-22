@@ -107,9 +107,13 @@ export const OtpCard = memo(function OtpCard({
       };
 
   const otpResult = otpSnapshot?.result;
-  const isOk = Boolean(otpResult && "Ok" in otpResult);
-  const okVal = otpResult && "Ok" in otpResult ? otpResult.Ok : null;
-  const errText = otpResult && "Err" in otpResult ? otpResult.Err : null;
+  const hasOtpResultObj = typeof otpResult === "object" && otpResult !== null;
+  const isOk = hasOtpResultObj && "Ok" in otpResult;
+  const okVal =
+    isOk && typeof otpResult.Ok === "object" && otpResult.Ok !== null
+      ? otpResult.Ok
+      : null;
+  const errText = hasOtpResultObj && "Err" in otpResult ? otpResult.Err : null;
 
   const totp = okVal && "Totp" in okVal ? okVal.Totp : null;
   const hotp = okVal && "Hotp" in okVal ? okVal.Hotp : null;
@@ -127,9 +131,12 @@ export const OtpCard = memo(function OtpCard({
     setIconFailed(false);
   }, [iconUrl]);
 
-  const monogram = getMonogramAvatar(entry.issuer, entry.name);
+  const safeIssuer = entry.issuer ?? "";
+  const safeName = entry.name ?? "";
+  const safeEntryType = entry.entry_type ?? "";
+  const monogram = getMonogramAvatar(safeIssuer, safeName);
   const compact = density === "compact";
-  const normalizedType = entry.entry_type.trim().toLowerCase();
+  const normalizedType = safeEntryType.trim().toLowerCase();
   const isStandardOtpType = ["totp", "hotp", "steam"].includes(normalizedType);
   const typeBadge =
     normalizedType === "hotp"
@@ -141,7 +148,7 @@ export const OtpCard = memo(function OtpCard({
         (entry.digits !== null && entry.digits !== 6)
         ? `${entry.digits ?? 6}位·${entry.period ?? 30}s`
         : null
-      : entry.entry_type.toUpperCase();
+      : safeEntryType.toUpperCase();
 
   const cardSurfaceClass = isOverlay
     ? "bg-cardHover border-accent/60 shadow-[0_14px_30px_-8px_rgb(15_23_42/0.35)] scale-[1.02]"

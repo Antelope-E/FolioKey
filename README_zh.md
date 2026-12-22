@@ -4,7 +4,7 @@
   <p><strong>离线优先、兼容 Aegis 格式的 Windows &amp; Android 跨端双因素身份验证器（支持端到端加密局域网同步）</strong></p>
   <p><a href="./README.md">English</a> | <strong>简体中文</strong></p>
   <p>
-    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.1-2563EB?style=flat-square" alt="Version v0.3.1" /></a>
+    <a href="https://github.com/Antelope-E/FolioKey/releases/latest"><img src="https://img.shields.io/badge/Version-v0.3.2-2563EB?style=flat-square" alt="Version v0.3.2" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-D97706?style=flat-square" alt="License: GPL-3.0-only" /></a>
     <a href="#monorepo-架构"><img src="https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI-DE5833?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
     <a href="#2-windows-桌面端tauri-v2"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" /></a>
@@ -192,7 +192,8 @@ cd android
 | `v0.1.0-core` | 共享 Rust Aegis 加解密、OTP 引擎、多级目录树、版本向量合并与内存安全会话管理 | 私有预发布阶段 |
 | `v0.2.0` | Windows Tauri v2 桌面端、DPAPI 快捷解锁、防监控剪贴板与响应式界面 | 私有预发布阶段 |
 | `v0.3.0` | Windows 局域网 E2EE 同步服务端、Android 原生客户端、反向加密信令与排序/收藏同步 | 首个公开版 |
-| `v0.3.1` | 桌面端倒计时条布局修复与双端防窥显隐状态机统一 | **当前版本** |
+| `v0.3.1` | 桌面端倒计时条布局修复与双端防窥显隐状态机统一 | 已发布 |
+| `v0.3.2` | 双端闪退与 ANR 链路加固、重复 UUID 自动去重、前端错误边界与脱敏崩溃日志 | **当前版本** |
 | `v0.4.x` | 可吊销快捷解锁令牌与定期主密码复验、可选自定义存储路径与离线密钥增强 | 规划中 |
 
 详细变更记录请参阅 [CHANGELOG.md](./CHANGELOG.md)。

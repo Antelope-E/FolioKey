@@ -80,7 +80,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.antelopee.foliokey.sync.QrImageDecoder
 import com.antelopee.foliokey.ui.theme.LocalFolioKeyColors
 import kotlinx.coroutines.delay
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.sin
@@ -131,15 +134,32 @@ fun QrScannerScreen(
 
     if (hasCameraPermission) {
         DisposableEffect(lifecycleOwner, previewView) {
-            var disposed = false
+            val disposed = AtomicBoolean(false)
             var activeProvider: ProcessCameraProvider? = null
-            val analyzerExecutor = Executors.newSingleThreadExecutor()
+            var activeAnalysis: ImageAnalysis? = null
+            val analyzerExecutor = ThreadPoolExecutor(
+                1,
+                1,
+                0L,
+                TimeUnit.MILLISECONDS,
+                LinkedBlockingQueue(),
+                ThreadPoolExecutor.DiscardPolicy(),
+            )
+            val safeAnalyzerExecutor = Executor { task ->
+                if (!disposed.get()) {
+                    runCatching { analyzerExecutor.execute(task) }
+                }
+            }
             val reader = QrImageDecoder.createQrReader()
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+            val cameraProviderFuture = runCatching {
+                ProcessCameraProvider.getInstance(context)
+            }.onFailure {
+                cameraBindFailed = true
+            }.getOrNull()
 
-            cameraProviderFuture.addListener(
+            cameraProviderFuture?.addListener(
                 {
-                    if (disposed) return@addListener
+                    if (disposed.get()) return@addListener
                     runCatching {
                         val provider = cameraProviderFuture.get()
                         activeProvider = provider
@@ -151,9 +171,9 @@ fun QrScannerScreen(
                             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                             .build()
                             .apply {
-                                setAnalyzer(analyzerExecutor) { imageProxy ->
+                                setAnalyzer(safeAnalyzerExecutor) { imageProxy ->
                                     try {
-                                        if (!disposed && !scanHandled.get()) {
+                                        if (!disposed.get() && !scanHandled.get()) {
                                             val yPlane = imageProxy.planes.firstOrNull()
                                             if (yPlane != null) {
                                                 val text = QrImageDecoder.decodeYPlane(
@@ -167,18 +187,21 @@ fun QrScannerScreen(
                                                     scanHandled.compareAndSet(false, true)
                                                 ) {
                                                     mainExecutor.execute {
-                                                        if (!disposed) {
+                                                        if (!disposed.get()) {
                                                             latestOnDecoded(text)
                                                         }
                                                     }
                                                 }
                                             }
                                         }
+                                    } catch (_: Throwable) {
+                                        // Ignore single-frame decoding or OEM buffer glitches.
                                     } finally {
-                                        imageProxy.close()
+                                        runCatching { imageProxy.close() }
                                     }
                                 }
                             }
+                        activeAnalysis = analysis
 
                         provider.unbindAll()
                         val camera = provider.bindToLifecycle(
@@ -198,11 +221,14 @@ fun QrScannerScreen(
             )
 
             onDispose {
-                disposed = true
+                disposed.set(true)
                 boundCamera = null
                 hasFlashUnit = false
                 torchEnabled = false
+                runCatching { activeAnalysis?.clearAnalyzer() }
+                activeAnalysis = null
                 runCatching { activeProvider?.unbindAll() }
+                activeProvider = null
                 runCatching { analyzerExecutor.shutdown() }
             }
         }

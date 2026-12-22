@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
     pub last_activity_unix: Arc<AtomicU64>,
     pub clipboard: ClipboardState,
+    pub shortcut_plugin_ready: AtomicBool,
     pub shortcut_warning: Mutex<Option<String>>,
     pub sync_runtime: Arc<tokio::sync::Mutex<SyncRuntime>>,
     pub active_pairing: Arc<Mutex<Option<ActivePairingSession>>>,
@@ -49,6 +50,7 @@ impl AppState {
             settings: Arc::new(Mutex::new(settings)),
             last_activity_unix: Arc::new(AtomicU64::new(now_unix())),
             clipboard: ClipboardState::new(),
+            shortcut_plugin_ready: AtomicBool::new(false),
             shortcut_warning: Mutex::new(None),
             sync_runtime: Arc::new(tokio::sync::Mutex::new(SyncRuntime::default())),
             active_pairing: Arc::new(Mutex::new(None)),
@@ -113,6 +115,14 @@ impl AppState {
 
         self.clipboard.clear_if_owned();
         Ok(was_unlocked)
+    }
+
+    pub fn set_shortcut_plugin_ready(&self, ready: bool) {
+        self.shortcut_plugin_ready.store(ready, Ordering::SeqCst);
+    }
+
+    pub fn is_shortcut_plugin_ready(&self) -> bool {
+        self.shortcut_plugin_ready.load(Ordering::SeqCst)
     }
 
     pub fn set_shortcut_warning(&self, warning: Option<String>) {

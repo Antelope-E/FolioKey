@@ -94,7 +94,6 @@ import com.antelopee.foliokey.ffi.FfiVaultEntry
 import com.antelopee.foliokey.ui.theme.FolioKeyColors
 import com.antelopee.foliokey.ui.theme.LocalFolioKeyColors
 import com.antelopee.foliokey.ui.theme.MonogramPalette
-import kotlin.math.abs
 
 @Immutable
 data class CardStyleSpec(
@@ -391,7 +390,7 @@ fun OtpEntryCard(
     )
 
     val palette = remember(primaryTitle, fk.monograms) {
-        val idx = abs(primaryTitle.lowercase().hashCode()) % fk.monograms.size
+        val idx = (primaryTitle.lowercase().hashCode() and Int.MAX_VALUE) % fk.monograms.size
         fk.monograms[idx]
     }
     val monogramChar = remember(primaryTitle) {

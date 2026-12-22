@@ -40,21 +40,28 @@ object QrImageDecoder {
         reader: MultiFormatReader,
     ): String? {
         if (width <= 0 || height <= 0 || rowStride < width) return null
-        val packed = ByteArray(width * height)
+        val totalPixelsLong = width.toLong() * height.toLong()
+        if (totalPixelsLong <= 0L || totalPixelsLong > Int.MAX_VALUE.toLong()) return null
+
+        val packed = ByteArray(totalPixelsLong.toInt())
         val src = yBuffer.duplicate()
         src.rewind()
+        val limit = src.limit()
+        if (limit <= 0) return null
 
         if (rowStride == width) {
             val toRead = minOf(src.remaining(), packed.size)
+            if (toRead < width) return null
             src.get(packed, 0, toRead)
         } else {
-            val rowScratch = ByteArray(rowStride)
+            val limitLong = limit.toLong()
+            val widthLong = width.toLong()
+            val rowStrideLong = rowStride.toLong()
             for (row in 0 until height) {
-                val rem = src.remaining()
-                if (rem < width) break
-                val step = minOf(rem, rowStride)
-                src.get(rowScratch, 0, step)
-                System.arraycopy(rowScratch, 0, packed, row * width, width)
+                val rowOffsetLong = row.toLong() * rowStrideLong
+                if (rowOffsetLong + widthLong > limitLong) break
+                src.position(rowOffsetLong.toInt())
+                src.get(packed, row * width, width)
             }
         }
 
