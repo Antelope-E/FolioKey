@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   advanceHotp,
   applyWindowTheme,
+  checkForUpdates,
   copyOtpCode,
   deleteEntry,
   deleteFolder,
@@ -52,6 +53,7 @@ import type {
   SyncStatusDto,
   ToastMessage,
   TrustedPeerDto,
+  UpdateCheckResultDto,
   UpdateSettingsPayload,
   VaultStatusDto,
   VaultSyncedEvent,
@@ -94,12 +96,16 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   sync_device_name: "",
   sync_port: 0,
   sync_auto_start: false,
+  auto_check_updates: false,
+  last_update_check_ms: 0,
   entry_order: [],
   folder_order: {},
 };
 
 const SIDEBAR_COLLAPSED_KEY = "foliokey.sidebarCollapsed";
 const REVEAL_AUTO_HIDE_MS = 10_000;
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const AUTO_UPDATE_DELAY_MS = 3_000;
 
 function toOtpRecord(list: DesktopOtpSnapshot[]): Record<string, DesktopOtpSnapshot> {
   const rec: Record<string, DesktopOtpSnapshot> = {};
@@ -163,6 +169,13 @@ export function App() {
     useState<SyncPeerPairedEvent | null>(null);
   const [lastSyncedEvent, setLastSyncedEvent] =
     useState<VaultSyncedEvent | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResultDto | null>(
+    null
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const checkingUpdateRef = useRef(false);
+  const autoUpdateTriggeredRef = useRef(false);
   const [entryModalConflict, setEntryModalConflict] = useState<
     "updated" | "deleted" | null
   >(null);
@@ -255,6 +268,63 @@ export function App() {
     },
     [dismissToast]
   );
+
+  const handleCheckUpdates = useCallback(async (silent: boolean = false) => {
+    if (checkingUpdateRef.current) {
+      return;
+    }
+    checkingUpdateRef.current = true;
+    if (!silent) {
+      setUpdateError(null);
+      setCheckingUpdate(true);
+    }
+    try {
+      const res = await checkForUpdates();
+      setUpdateInfo(res);
+      setUpdateError(null);
+      setSettings((prev) => ({
+        ...prev,
+        last_update_check_ms: res.checked_at_ms,
+      }));
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(String(err));
+      }
+    } finally {
+      checkingUpdateRef.current = false;
+      if (!silent) {
+        setCheckingUpdate(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      !settingsLoaded ||
+      !settings.auto_check_updates ||
+      autoUpdateTriggeredRef.current
+    ) {
+      return;
+    }
+    const lastCheck = settings.last_update_check_ms;
+    const due =
+      lastCheck === 0 || Date.now() - lastCheck >= AUTO_UPDATE_INTERVAL_MS;
+    if (!due) {
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      autoUpdateTriggeredRef.current = true;
+      void handleCheckUpdates(true);
+    }, AUTO_UPDATE_DELAY_MS);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [
+    settingsLoaded,
+    settings.auto_check_updates,
+    settings.last_update_check_ms,
+    handleCheckUpdates,
+  ]);
 
   const pushToast = useCallback(
     (
@@ -1508,6 +1578,7 @@ export function App() {
         favoriteCount={favoriteCount}
         activeFilter={activeFilter}
         shortcutWarning={vaultStatus.shortcut_warning}
+        hasUpdate={Boolean(updateInfo?.has_update)}
         syncStatus={syncStatus}
         onSelectFilter={handleSelectFilter}
         onReorderFolders={handleReorderFolders}
@@ -1528,6 +1599,10 @@ export function App() {
         }}
         onOpenSyncSettings={() => {
           setSettingsInitialTab("sync");
+          setSettingsOpen(true);
+        }}
+        onOpenAboutSettings={() => {
+          setSettingsInitialTab("about");
           setSettingsOpen(true);
         }}
         onLockNow={handleLockNow}
@@ -1645,6 +1720,9 @@ export function App() {
             trustedPeers={trustedPeers}
             lastPairedEvent={lastPairedEvent}
             lastSyncedEvent={lastSyncedEvent}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            updateError={updateError}
             isShortcutRecording={isShortcutRecording}
             onClose={() => {
               setIsShortcutRecording(false);
@@ -1652,6 +1730,7 @@ export function App() {
             }}
             onPatchSettings={patchSettings}
             onRefreshSyncState={refreshSyncState}
+            onCheckUpdates={() => handleCheckUpdates(false)}
             onStatusChanged={() => void loadStatus()}
             onShortcutRecordingChange={setIsShortcutRecording}
             onToast={pushToast}

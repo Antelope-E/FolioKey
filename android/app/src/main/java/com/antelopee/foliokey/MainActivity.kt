@@ -62,6 +62,7 @@ import com.antelopee.foliokey.ui.sheets.EntryEditorSheet
 import com.antelopee.foliokey.ui.theme.FolioKeyTheme
 import com.antelopee.foliokey.ui.theme.LocalFolioKeyColors
 import com.antelopee.foliokey.ui.theme.isThemeDark
+import com.antelopee.foliokey.update.UpdateChecker
 import com.antelopee.foliokey.viewmodel.LockState
 import com.antelopee.foliokey.viewmodel.PendingPickerKind
 import com.antelopee.foliokey.viewmodel.VaultFilter
@@ -423,6 +424,8 @@ private fun FolioKeyAppRoot(
                             biometricAvailable = uiState.biometricAvailable,
                             trustedPeerCount = uiState.trustedPeers.size,
                             isBusy = uiState.isBusy,
+                            updateCheckState = uiState.updateCheckState,
+                            crashLogSizeBytes = uiState.crashLogSizeBytes,
                             onBack = { popRoute() },
                             onSetThemeMode = viewModel::setThemeMode,
                             onSetGridColumns = viewModel::setGridColumns,
@@ -447,6 +450,24 @@ private fun FolioKeyAppRoot(
                             onOpenLanSync = {
                                 viewModel.clearFocus()
                                 pushRoute(AppRoutes.LAN_SYNC)
+                            },
+                            onCheckForUpdates = viewModel::checkForUpdatesManually,
+                            onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                            onRefreshCrashLog = viewModel::refreshCrashLogStatus,
+                            onLoadCrashLog = viewModel::loadCrashLogSnapshot,
+                            onClearCrashLog = viewModel::clearCrashLog,
+                            onCopyPlainText = viewModel::copyPlainText,
+                            onOpenExternalUrl = { url ->
+                                if (!UpdateChecker.isAllowedGitHubUrl(url)) {
+                                    viewModel.showToastMessage("链接无效", isError = true)
+                                } else {
+                                    viewModel.armExternalExemption(durationMs = 30_000L)
+                                    val launched = UpdateChecker.openAllowedUrl(activity, url)
+                                    if (!launched) {
+                                        viewModel.clearExternalExemption()
+                                        viewModel.showToastMessage("无法打开浏览器", isError = true)
+                                    }
+                                }
                             },
                         )
                     }

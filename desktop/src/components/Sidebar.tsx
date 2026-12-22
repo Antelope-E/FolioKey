@@ -35,7 +35,13 @@ import {
   Upload,
   Wifi,
 } from "lucide-react";
-import type { ActiveFilter, FolderNode, FolderTree, SyncStatusDto } from "../types";
+import {
+  APP_VERSION,
+  type ActiveFilter,
+  type FolderNode,
+  type FolderTree,
+  type SyncStatusDto,
+} from "../types";
 import { getMonogramAvatar } from "../utils/avatar";
 import { countUniqueEntriesInNode } from "../utils/otpFormat";
 import { BrandLogo } from "./ui/BrandLogo";
@@ -48,6 +54,7 @@ interface SidebarProps {
   favoriteCount: number;
   activeFilter: ActiveFilter;
   shortcutWarning: string | null;
+  hasUpdate?: boolean;
   syncStatus: SyncStatusDto | null;
   onSelectFilter: (filter: ActiveFilter) => void;
   onReorderFolders: (parentPath: string, nextOrder: string[]) => void;
@@ -58,6 +65,7 @@ interface SidebarProps {
   onOpenExport: () => void;
   onOpenSettings: () => void;
   onOpenSyncSettings: () => void;
+  onOpenAboutSettings: () => void;
   onLockNow: () => void;
 }
 
@@ -359,6 +367,7 @@ export function Sidebar({
   favoriteCount,
   activeFilter,
   shortcutWarning,
+  hasUpdate,
   syncStatus,
   onSelectFilter,
   onReorderFolders,
@@ -369,6 +378,7 @@ export function Sidebar({
   onOpenExport,
   onOpenSettings,
   onOpenSyncSettings,
+  onOpenAboutSettings,
   onLockNow,
 }: SidebarProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -582,15 +592,23 @@ export function Sidebar({
       {/* Brand header */}
       <div
         className={`h-12 border-b border-hairline flex items-center shrink-0 ${
-          collapsed ? "justify-center px-1.5" : "justify-between px-3.5"
+          collapsed ? "justify-center px-1.5" : "justify-between px-3"
         }`}
       >
         {!collapsed && (
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <BrandLogo className="h-6 w-6 shrink-0" />
             <span className="text-sm font-semibold tracking-tight text-ink truncate">
               FolioKey
             </span>
+            <button
+              type="button"
+              onClick={onOpenAboutSettings}
+              title="关于 FolioKey"
+              className="text-[10px] font-mono text-inkMuted hover:text-ink transition-colors shrink-0 pt-0.5"
+            >
+              v{APP_VERSION}
+            </button>
           </div>
         )}
 
@@ -890,19 +908,30 @@ export function Sidebar({
         <button
           type="button"
           onClick={onOpenSettings}
-          title={shortcutWarning ? `设置（${shortcutWarning}）` : "设置"}
+          title={
+            shortcutWarning
+              ? `设置（${shortcutWarning}）`
+              : hasUpdate
+              ? "设置（发现新版本）"
+              : "设置"
+          }
           className={`relative flex items-center justify-center rounded-lg border border-transparent bg-transparent hover:bg-line/[0.06] text-[11px] text-inkSub hover:text-ink transition-colors ${
             collapsed ? "py-2" : "gap-1.5 py-1.5"
           }`}
         >
           <Settings className="h-3.5 w-3.5 shrink-0" />
           {!collapsed && <span>设置</span>}
-          {shortcutWarning && (
+          {shortcutWarning ? (
             <span
               className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-warn ring-2 ring-sidebar"
               title={shortcutWarning}
             />
-          )}
+          ) : hasUpdate ? (
+            <span
+              className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-sidebar"
+              title="发现新版本"
+            />
+          ) : null}
         </button>
         <button
           type="button"

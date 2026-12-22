@@ -1,3 +1,6 @@
+export const APP_VERSION = "0.4.0";
+export const REPO_URL = "https://github.com/Antelope-E/FolioKey";
+
 export type VaultLifecycleStatus = "uninitialized" | "locked" | "unlocked";
 
 export type ThemeMode = "system" | "dark" | "light";
@@ -146,6 +149,8 @@ export interface AppSettings {
   sync_device_name: string;
   sync_port: number;
   sync_auto_start: boolean;
+  auto_check_updates: boolean;
+  last_update_check_ms: number;
   entry_order: string[];
   folder_order: Record<string, string[]>;
 }
@@ -155,7 +160,27 @@ export type SettingsTab =
   | "security"
   | "hotkey"
   | "sync"
-  | "backup";
+  | "backup"
+  | "about";
+
+export interface UpdateCheckResultDto {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  published_at: string | null;
+  release_url: string;
+  download_url: string | null;
+  checksums_url: string | null;
+  asset_size_bytes: number | null;
+  asset_sha256: string | null;
+  notes_plain: string;
+  checked_at_ms: number;
+}
+
+export interface CrashLogStatusDto {
+  exists: boolean;
+  size_bytes: number;
+}
 
 export interface SyncStatusDto {
   running: boolean;
@@ -213,7 +238,10 @@ export interface VaultSyncedEvent {
 }
 
 export type UpdateSettingsPayload = Partial<
-  Omit<AppSettings, "device_id" | "entry_order" | "folder_order">
+  Omit<
+    AppSettings,
+    "device_id" | "entry_order" | "folder_order" | "last_update_check_ms"
+  >
 >;
 
 export type ActiveFilter =

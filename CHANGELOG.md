@@ -4,6 +4,19 @@ All notable changes to FolioKey are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Windows**: Added a `Settings → About` tab and direct sidebar version shortcut (preserving the existing bottom-left `2×2` action layout); implemented host-side GitHub Releases update checking over native WinHTTP (manual trigger by default, optional daily auto-check disabled by default, 5s per-stage and 15s total read timeouts, 256 KiB response limit, redirects and cookies disabled, strict allowlisted external link opening, and plaintext release notes display); added `crash.log` status inspection, folder open, and clear actions.
+- **Android**: Added a dedicated About & Updates section below Data & Sync in Settings; implemented GitHub Releases update checking over native `HttpsURLConnection` (manual trigger by default, auto-check disabled by default, without `REQUEST_INSTALL_PACKAGES` permission, strict allowlisted handoff to the system browser for downloads); added read-only `crash.log` viewing, copying, and clearing.
+
+### Fixed & Security
+- Fixed a byte-slicing panic on Windows when `assets[].digest` contains multibyte UTF-8 characters and fixed WinHTTP `HRESULT` error-code mapping.
+- Tightened URL allowlists on both platforms to reject percent-encoded path traversal and unexpected query or fragment components.
+- Fixed leftover background lock-screen exemptions when Android external link validation or launch fails, and added a foreground gate for delayed cold-start update checks.
+- Switched `crash.log` reads on both platforms to bounded tail reads, with process-level mutex locking and `otpauth://` / `foliokey-pair://` redaction on Windows.
+- Updated Windows to advance `last_update_check_ms` only when an update check succeeds, and guarded Android release-note truncation against splitting UTF-16 surrogate pairs.
+
 ## [0.3.2] - 2026-12-22
 
 ### Fixed

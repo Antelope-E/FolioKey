@@ -30,6 +30,7 @@ use crate::sync_peers::{self, TrustedPeerDto};
 use crate::sync_server::{
     self, PairingSessionDto, SyncEventSink, SyncStatusDto, TauriSyncEventSink,
 };
+use crate::updater::{self, UpdateCheckResultDto};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -71,6 +72,18 @@ pub struct QrMatrixDto {
     pub modules: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CrashLogStatusDto {
+    pub exists: bool,
+    pub size_bytes: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct UpdateSettingsPayload {
@@ -93,6 +106,7 @@ pub struct UpdateSettingsPayload {
     pub sync_device_name: Option<String>,
     pub sync_port: Option<u16>,
     pub sync_auto_start: Option<bool>,
+    pub auto_check_updates: Option<bool>,
 }
 
 /// Applies an incremental settings patch on top of `previous`, preserving omitted fields,
@@ -162,6 +176,9 @@ pub(crate) fn apply_settings_patch(
     }
     if let Some(sync_auto_start) = payload.sync_auto_start {
         next.sync_auto_start = sync_auto_start;
+    }
+    if let Some(auto_check_updates) = payload.auto_check_updates {
+        next.auto_check_updates = auto_check_updates;
     }
 
     Ok(next)
@@ -1400,6 +1417,7 @@ pub async fn update_settings(
         let mut guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
         next.entry_order = guard.entry_order.clone();
         next.folder_order = guard.folder_order.clone();
+        next.last_update_check_ms = guard.last_update_check_ms;
         save_settings(&state.data_dir, &next)?;
         *guard = next.clone();
         state.touch_activity();
@@ -1580,6 +1598,104 @@ pub async fn trigger_peer_sync_cmd(app: AppHandle, peer_device_id: String) -> Ap
     }
     let handle = state.sync_handle();
     sync_server::trigger_peer_sync(&handle, &peer_device_id).await
+}
+
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> AppResult<UpdateCheckResultDto> {
+    run_blocking(move || {
+        let checked_at_ms = now_unix_ms();
+        let result = updater::check_latest_release(checked_at_ms);
+
+        if result.is_ok() {
+            let state = app.state::<AppState>();
+            if let Ok(_io_guard) = state.io_mutex.lock() {
+                if let Ok(mut guard) = state.settings.lock() {
+                    guard.last_update_check_ms = checked_at_ms;
+                    let _ = save_settings(&state.data_dir, &guard);
+                }
+            };
+        }
+
+        result
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn open_allowed_url(state: State<'_, AppState>, url: String) -> AppResult<()> {
+    updater::open_allowed_url(&url)?;
+    if state.is_unlocked().unwrap_or(false) {
+        state.touch_activity();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_crash_log_status(state: State<'_, AppState>) -> AppResult<CrashLogStatusDto> {
+    let path = state.data_dir.join("crash.log");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(CrashLogStatusDto {
+            exists: true,
+            size_bytes: meta.len(),
+        }),
+        _ => Ok(CrashLogStatusDto {
+            exists: false,
+            size_bytes: 0,
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn open_crash_log_dir(state: State<'_, AppState>) -> AppResult<String> {
+    fs::create_dir_all(&state.data_dir)?;
+    let crash_path = state.data_dir.join("crash.log");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let path_str = crash_path.to_string_lossy();
+        let spawned = if crash_path.is_file() && !path_str.contains('"') {
+            Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", path_str))
+                .spawn()
+        } else {
+            Command::new("explorer.exe").arg(&state.data_dir).spawn()
+        };
+        spawned.map_err(|e| AppError::Io(format!("无法打开日志目录: {e}")))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = crash_path;
+        let _ = Command::new("xdg-open").arg(&state.data_dir).spawn();
+    }
+
+    if state.is_unlocked().unwrap_or(false) {
+        state.touch_activity();
+    }
+    Ok(state.data_dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn clear_crash_log(state: State<'_, AppState>) -> AppResult<CrashLogStatusDto> {
+    let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    let _crash_guard = match crate::CRASH_LOG_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let path = state.data_dir.join("crash.log");
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if state.is_unlocked().unwrap_or(false) {
+        state.touch_activity();
+    }
+    Ok(CrashLogStatusDto {
+        exists: false,
+        size_bytes: 0,
+    })
 }
 
 /// Shows, unminimizes, and focuses the main window (used by tray, single-instance, and hotkey).

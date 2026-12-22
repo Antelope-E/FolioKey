@@ -12,13 +12,14 @@ mod state;
 mod storage;
 mod sync_peers;
 mod sync_server;
+mod updater;
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ const CRASH_LOG_TAIL_KEEP_BYTES: usize = 32 * 1024;
 const CRASH_SUMMARY_MAX_CHARS: usize = 200;
 
 static CRASH_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+pub(crate) static CRASH_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn set_crash_log_dir(dir: Option<PathBuf>) {
     let slot = CRASH_LOG_DIR.get_or_init(|| Mutex::new(None));
@@ -72,6 +74,12 @@ fn extract_basename(file: &str) -> &str {
     }
 }
 
+fn looks_like_sensitive_uri_start(chars: &[char], idx: usize) -> bool {
+    let slice: String = chars[idx..chars.len().min(idx + 16)].iter().collect();
+    let lower = slice.to_ascii_lowercase();
+    lower.starts_with("otpauth://") || lower.starts_with("foliokey-pair://")
+}
+
 fn looks_like_path_start(chars: &[char], idx: usize) -> bool {
     if idx + 2 < chars.len()
         && chars[idx].is_ascii_alphabetic()
@@ -80,13 +88,15 @@ fn looks_like_path_start(chars: &[char], idx: usize) -> bool {
     {
         return true;
     }
-    let slice: String = chars[idx..chars.len().min(idx + 8)].iter().collect();
+    let slice: String = chars[idx..chars.len().min(idx + 16)].iter().collect();
     let lower = slice.to_ascii_lowercase();
     lower.starts_with("\\users\\")
         || lower.starts_with("/users/")
         || lower.starts_with("/home/")
         || lower.starts_with("\\\\?\\")
         || lower.starts_with("file://")
+        || lower.starts_with("otpauth://")
+        || lower.starts_with("foliokey-pair://")
 }
 
 fn redact_sensitive_runs(input: &str) -> String {
@@ -95,6 +105,19 @@ fn redact_sensitive_runs(input: &str) -> String {
     let mut i = 0;
 
     while i < chars.len() {
+        if looks_like_sensitive_uri_start(&chars, i) {
+            out.push_str("<redacted>");
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !matches!(
+                    chars[i],
+                    '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>'
+                )
+            {
+                i += 1;
+            }
+            continue;
+        }
         if looks_like_path_start(&chars, i) {
             out.push_str("<path>");
             while i < chars.len()
@@ -173,7 +196,49 @@ fn sanitize_crash_text(raw: &str) -> String {
     }
 }
 
-fn append_redacted_crash_log(
+fn read_bounded_tail(path: &Path, max_tail: usize) -> Vec<u8> {
+    if max_tail == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    let tail_cap = file_len.min(max_tail as u64);
+    if tail_cap == 0 {
+        return Vec::new();
+    }
+    let truncated = file_len > tail_cap;
+    if truncated {
+        let Ok(offset) = i64::try_from(tail_cap) else {
+            return Vec::new();
+        };
+        if file.seek(SeekFrom::End(-offset)).is_err() {
+            return Vec::new();
+        }
+    }
+    let mut buf = Vec::with_capacity(tail_cap as usize);
+    if file.take(tail_cap).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    if !truncated {
+        return buf;
+    }
+    let utf8_start = buf
+        .iter()
+        .position(|&b| (b & 0xC0) != 0x80)
+        .unwrap_or(buf.len());
+    let sliced = &buf[utf8_start..];
+    match sliced.iter().position(|&b| b == b'\n') {
+        Some(pos) if pos + 1 < sliced.len() => sliced[pos + 1..].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn append_redacted_crash_log_inner(
     dir: &Path,
     kind: &str,
     thread_name: &str,
@@ -194,28 +259,12 @@ fn append_redacted_crash_log(
     let entry_bytes = entry.as_bytes();
 
     if let Ok(meta) = fs::metadata(&path) {
-        let existing_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if existing_len.saturating_add(entry_bytes.len()) > MAX_CRASH_LOG_BYTES {
-            let tail = fs::read(&path).ok().map(|existing| {
-                let max_tail = CRASH_LOG_TAIL_KEEP_BYTES
-                    .min(MAX_CRASH_LOG_BYTES.saturating_sub(entry_bytes.len()));
-                if existing.len() <= max_tail {
-                    existing
-                } else {
-                    let start = existing.len() - max_tail;
-                    let sliced = &existing[start..];
-                    match sliced.iter().position(|&b| b == b'\n') {
-                        Some(pos) if pos + 1 < sliced.len() => sliced[pos + 1..].to_vec(),
-                        _ => Vec::new(),
-                    }
-                }
-            });
-            let mut combined = Vec::with_capacity(
-                tail.as_ref().map_or(0, Vec::len).saturating_add(entry_bytes.len()),
-            );
-            if let Some(t) = tail {
-                combined.extend_from_slice(&t);
-            }
+        if meta.len().saturating_add(entry_bytes.len() as u64) > MAX_CRASH_LOG_BYTES as u64 {
+            let max_tail = CRASH_LOG_TAIL_KEEP_BYTES
+                .min(MAX_CRASH_LOG_BYTES.saturating_sub(entry_bytes.len()));
+            let tail = read_bounded_tail(&path, max_tail);
+            let mut combined = Vec::with_capacity(tail.len().saturating_add(entry_bytes.len()));
+            combined.extend_from_slice(&tail);
             if combined.len().saturating_add(entry_bytes.len()) <= MAX_CRASH_LOG_BYTES {
                 combined.extend_from_slice(entry_bytes);
                 let _ = fs::write(&path, &combined);
@@ -230,6 +279,22 @@ fn append_redacted_crash_log(
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(entry_bytes);
     }
+}
+
+fn append_redacted_crash_log(
+    dir: &Path,
+    kind: &str,
+    thread_name: &str,
+    location: &str,
+    raw_summary: &str,
+) {
+    let _crash_guard = match CRASH_LOG_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+
+    append_redacted_crash_log_inner(dir, kind, thread_name, location, raw_summary);
 }
 
 fn format_panic_payload(info: &PanicHookInfo<'_>) -> String {
@@ -624,6 +689,11 @@ pub fn run() {
             commands::list_trusted_peers_cmd,
             commands::revoke_trusted_peer_cmd,
             commands::trigger_peer_sync_cmd,
+            commands::check_for_updates,
+            commands::open_allowed_url,
+            commands::get_crash_log_status,
+            commands::open_crash_log_dir,
+            commands::clear_crash_log,
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -680,11 +750,44 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_crash_text_redacts_otpauth_and_pairing_uris() {
+        let raw = "err otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub next foliokey-pair://v1?data=SuperSecretPairToken123456&host=192.168.1.5 ok";
+        let sanitized = sanitize_crash_text(raw);
+        assert!(!sanitized.contains("alice@example.com"));
+        assert!(!sanitized.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!sanitized.contains("SuperSecretPairToken123456"));
+        assert!(!sanitized.contains("secret="));
+        assert!(!sanitized.contains("otpauth://"));
+        assert!(!sanitized.contains("foliokey-pair://"));
+        assert!(sanitized.contains("next"));
+        assert!(sanitized.contains("ok"));
+    }
+
+    #[test]
+    fn append_redacted_crash_log_rotates_large_file_bounded() {
+        let dir = std::env::temp_dir().join(format!("foliokey_crash_large_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&dir);
+        let log_path = dir.join("crash.log");
+        let line = "异常记录-多字节UTF8内容-测试行\n";
+        let mut content = String::with_capacity(1_250_000);
+        while content.len() < 1_200_000 {
+            content.push_str(line);
+        }
+        let _ = fs::write(&log_path, content.as_bytes());
+        append_redacted_crash_log_inner(&dir, "panic", "worker", "lib.rs:42:1", "final_marker");
+        let len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(u64::MAX);
+        assert!(len > 0 && len <= MAX_CRASH_LOG_BYTES as u64);
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(text.contains("final_marker"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn append_redacted_crash_log_caps_size_at_64_kib() {
         let dir = std::env::temp_dir().join(format!("foliokey_crash_log_{}", Uuid::new_v4()));
         let long_msg = "x".repeat(160);
         for _ in 0..600 {
-            append_redacted_crash_log(&dir, "panic", "worker", "lib.rs:10:2", &long_msg);
+            append_redacted_crash_log_inner(&dir, "panic", "worker", "lib.rs:10:2", &long_msg);
         }
         let log_path = dir.join("crash.log");
         let len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(u64::MAX);

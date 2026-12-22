@@ -7,6 +7,7 @@ import {
   Copy,
   Database,
   FolderOpen,
+  Info,
   Keyboard,
   KeyRound,
   LayoutGrid,
@@ -31,10 +32,12 @@ import type {
   SyncStatusDto,
   ThemeMode,
   TrustedPeerDto,
+  UpdateCheckResultDto,
   UpdateSettingsPayload,
   VaultStatusDto,
   VaultSyncedEvent,
 } from "../types";
+import { AboutPanel } from "./AboutPanel";
 import { SyncPanel } from "./SyncPanel";
 import { SegmentedControl } from "./ui/SegmentedControl";
 import { ShortcutRecorder } from "./ui/ShortcutRecorder";
@@ -51,10 +54,14 @@ interface SettingsModalProps {
   trustedPeers: TrustedPeerDto[];
   lastPairedEvent: SyncPeerPairedEvent | null;
   lastSyncedEvent: VaultSyncedEvent | null;
+  updateInfo: UpdateCheckResultDto | null;
+  checkingUpdate: boolean;
+  updateError: string | null;
   isShortcutRecording: boolean;
   onClose: () => void;
   onPatchSettings: (partial: UpdateSettingsPayload) => void;
   onRefreshSyncState: () => Promise<SyncStatusDto | null>;
+  onCheckUpdates: () => Promise<void>;
   onStatusChanged: () => void;
   onShortcutRecordingChange: (recording: boolean) => void;
   onToast: (kind: "success" | "error" | "info", text: string) => void;
@@ -81,10 +88,14 @@ export function SettingsModal({
   trustedPeers,
   lastPairedEvent,
   lastSyncedEvent,
+  updateInfo,
+  checkingUpdate,
+  updateError,
   isShortcutRecording,
   onClose,
   onPatchSettings,
   onRefreshSyncState,
+  onCheckUpdates,
   onStatusChanged,
   onShortcutRecordingChange,
   onToast,
@@ -291,6 +302,7 @@ export function SettingsModal({
     { id: "hotkey", label: "热键", icon: Keyboard },
     { id: "sync", label: "同步", icon: RefreshCw },
     { id: "backup", label: "备份", icon: Database },
+    { id: "about", label: "关于", icon: Info },
   ];
 
   const clipboardOptions: Array<{ value: number; label: string }> = [
@@ -353,8 +365,8 @@ export function SettingsModal({
           </button>
         </div>
 
-        {/* Compact horizontal 5-tab switcher */}
-        <div className="px-4 py-2 border-b border-hairline bg-sidebar grid grid-cols-5 gap-1 shrink-0">
+        {/* Compact horizontal 6-tab switcher */}
+        <div className="px-3 py-2 border-b border-hairline bg-sidebar grid grid-cols-6 gap-1 shrink-0">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -363,14 +375,14 @@ export function SettingsModal({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`relative flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                className={`relative flex items-center justify-center gap-1 px-1 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
                   active
                     ? "bg-card text-accent border border-accent/35 shadow-sm"
                     : "text-inkSub hover:text-ink hover:bg-line/[0.06] border border-transparent"
                 }`}
               >
                 <Icon
-                  className={`h-3.5 w-3.5 shrink-0 ${
+                  className={`h-3 w-3 shrink-0 ${
                     active ? "text-accent" : "text-inkMuted"
                   }`}
                 />
@@ -380,6 +392,9 @@ export function SettingsModal({
                 )}
                 {item.id === "sync" && syncStatus?.pairing_active && (
                   <span className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse shrink-0" />
+                )}
+                {item.id === "about" && updateInfo?.has_update && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
                 )}
               </button>
             );
@@ -849,6 +864,18 @@ export function SettingsModal({
                 </div>
               </div>
             </div>
+          )}
+
+          {activeTab === "about" && (
+            <AboutPanel
+              settings={settings}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              updateError={updateError}
+              onCheckUpdates={onCheckUpdates}
+              onPatchSettings={onPatchSettings}
+              onToast={onToast}
+            />
           )}
 
           {actionError && (

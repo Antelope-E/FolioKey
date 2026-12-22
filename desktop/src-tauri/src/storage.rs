@@ -241,6 +241,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub sync_auto_start: bool,
     #[serde(default)]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_ms: u64,
+    #[serde(default)]
     pub entry_order: Vec<String>,
     #[serde(default)]
     pub folder_order: BTreeMap<String, Vec<String>>,
@@ -269,6 +273,8 @@ impl Default for AppSettings {
             sync_device_name: default_sync_device_name(),
             sync_port: 0,
             sync_auto_start: false,
+            auto_check_updates: false,
+            last_update_check_ms: 0,
             entry_order: Vec::new(),
             folder_order: BTreeMap::new(),
         }
@@ -650,6 +656,8 @@ mod tests {
         assert!(parsed.sync_device_name.chars().count() <= 48);
         assert_eq!(parsed.sync_port, 0);
         assert!(!parsed.sync_auto_start);
+        assert!(!parsed.auto_check_updates);
+        assert_eq!(parsed.last_update_check_ms, 0);
         assert!(parsed.entry_order.is_empty());
         assert!(parsed.folder_order.is_empty());
 

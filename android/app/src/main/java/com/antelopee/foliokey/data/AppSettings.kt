@@ -59,6 +59,8 @@ data class AppSettings(
     val tapBehavior: TapBehavior = TapBehavior.FOCUS_AND_COPY,
     val entryOrder: List<String> = emptyList(),
     val folderOrder: Map<String, List<String>> = emptyMap(),
+    val autoCheckUpdates: Boolean = false,
+    val lastUpdateCheckEpochMs: Long = 0L,
 ) {
     val localDeviceId: String
         get() = deviceId

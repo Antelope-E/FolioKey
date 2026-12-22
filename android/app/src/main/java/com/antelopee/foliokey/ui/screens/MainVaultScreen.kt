@@ -601,6 +601,16 @@ fun MainVaultScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                         },
+                        badge = {
+                            if (uiState.hasAvailableUpdate) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(fk.accent),
+                                )
+                            }
+                        },
                         colors = drawerItemColors,
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.height(44.dp),
@@ -744,14 +754,25 @@ fun MainVaultScreen(
                                 titleContentColor = fk.textPrimary,
                             ),
                             navigationIcon = {
-                                IconButton(
+                                    IconButton(
                                     onClick = {
                                         onDismissToast()
                                         keyboardController?.hide()
                                         scope.launch { drawerState.open() }
                                     },
                                 ) {
-                                    Icon(Icons.Outlined.Menu, contentDescription = "打开目录菜单")
+                                    Box {
+                                        Icon(Icons.Outlined.Menu, contentDescription = "打开目录菜单")
+                                        if (uiState.hasAvailableUpdate) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(fk.accent),
+                                            )
+                                        }
+                                    }
                                 }
                             },
                             title = {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.time.Instant
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -24,6 +25,50 @@ object CrashLogHandler {
 
     private val installed = AtomicBoolean(false)
     private val fileLock = Any()
+
+    data class CrashLogSnapshot(
+        val exists: Boolean,
+        val sizeBytes: Long,
+        val content: String,
+    )
+
+    fun getStatusSizeBytes(context: Context): Long = runCatching {
+        synchronized(fileLock) {
+            val file = File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            if (file.exists() && file.isFile) file.length().coerceAtLeast(0L) else 0L
+        }
+    }.getOrDefault(0L)
+
+    fun readLog(context: Context): CrashLogSnapshot = runCatching {
+        synchronized(fileLock) {
+            val file = File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            if (!file.exists() || !file.isFile) {
+                return@runCatching CrashLogSnapshot(exists = false, sizeBytes = 0L, content = "")
+            }
+            val length = file.length().coerceAtLeast(0L)
+            if (length == 0L) {
+                return@runCatching CrashLogSnapshot(exists = false, sizeBytes = 0L, content = "")
+            }
+            val rawTail = readTailBounded(file, MAX_LOG_BYTES)
+            val tail = if (length > MAX_LOG_BYTES) {
+                alignToNextLineStart(rawTail)
+            } else {
+                rawTail
+            }
+            CrashLogSnapshot(
+                exists = true,
+                sizeBytes = length,
+                content = String(tail, Charsets.UTF_8).trim(),
+            )
+        }
+    }.getOrDefault(CrashLogSnapshot(exists = false, sizeBytes = 0L, content = ""))
+
+    fun clearLog(context: Context): Boolean = runCatching {
+        synchronized(fileLock) {
+            val file = File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            if (!file.exists()) true else file.delete()
+        }
+    }.getOrDefault(false)
 
     fun install(context: Context) {
         if (!installed.compareAndSet(false, true)) return
@@ -122,24 +167,14 @@ object CrashLogHandler {
                     out.flush()
                 }
             } else {
-                val maxTailBytes = MAX_LOG_BYTES - entry.size
+                val maxTailBytes = (MAX_LOG_BYTES - entry.size).coerceAtLeast(0)
                 val tail = if (maxTailBytes > 0 && file.exists()) {
-                    val existing = runCatching { file.readBytes() }.getOrNull() ?: ByteArray(0)
-                    if (existing.size <= maxTailBytes) {
-                        existing
+                    val bounded = runCatching { readTailBounded(file, maxTailBytes) }
+                        .getOrDefault(ByteArray(0))
+                    if (existingLength > maxTailBytes.toLong()) {
+                        alignToNextLineStart(bounded, fallbackEmpty = true)
                     } else {
-                        var start = existing.size - maxTailBytes
-                        while (start < existing.size && existing[start] != '\n'.code.toByte()) {
-                            start += 1
-                        }
-                        if (start < existing.size) {
-                            start += 1
-                        }
-                        if (start < existing.size) {
-                            existing.copyOfRange(start, existing.size)
-                        } else {
-                            ByteArray(0)
-                        }
+                        bounded
                     }
                 } else {
                     ByteArray(0)
@@ -152,6 +187,51 @@ object CrashLogHandler {
                     out.flush()
                 }
             }
+        }
+    }
+
+    private fun readTailBounded(file: File, maxBytes: Int): ByteArray {
+        if (maxBytes <= 0 || !file.exists() || !file.isFile) return ByteArray(0)
+        return RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            if (len <= 0L) return@use ByteArray(0)
+            val toRead = minOf(len, maxBytes.toLong()).toInt()
+            val seekPos = len - toRead.toLong()
+            val buf = ByteArray(toRead)
+            raf.seek(seekPos)
+            var offset = 0
+            while (offset < toRead) {
+                val read = raf.read(buf, offset, toRead - offset)
+                if (read < 0) break
+                offset += read
+            }
+            val actual = if (offset == toRead) buf else buf.copyOfRange(0, offset)
+            if (seekPos > 0L && actual.isNotEmpty()) {
+                var start = 0
+                var skipped = 0
+                while (start < actual.size && skipped < 3 && (actual[start].toInt() and 0xC0) == 0x80) {
+                    start += 1
+                    skipped += 1
+                }
+                if (start > 0) actual.copyOfRange(start, actual.size) else actual
+            } else {
+                actual
+            }
+        }
+    }
+
+    private fun alignToNextLineStart(bytes: ByteArray, fallbackEmpty: Boolean = false): ByteArray {
+        if (bytes.isEmpty()) return bytes
+        var start = 0
+        while (start < bytes.size && bytes[start] != '\n'.code.toByte()) {
+            start += 1
+        }
+        return if (start < bytes.size && start + 1 < bytes.size) {
+            bytes.copyOfRange(start + 1, bytes.size)
+        } else if (fallbackEmpty) {
+            ByteArray(0)
+        } else {
+            bytes
         }
     }
 }

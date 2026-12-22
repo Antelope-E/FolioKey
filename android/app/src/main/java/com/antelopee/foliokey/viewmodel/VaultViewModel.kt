@@ -1,7 +1,10 @@
 package com.antelopee.foliokey.viewmodel
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -11,6 +14,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
+import com.antelopee.foliokey.BuildConfig
 import com.antelopee.foliokey.data.AppSettings
 import com.antelopee.foliokey.data.CardDensity
 import com.antelopee.foliokey.data.NextOtpMode
@@ -35,6 +39,7 @@ import com.antelopee.foliokey.ffi.pairWithDesktop
 import com.antelopee.foliokey.ffi.parseOtpauthUriPreview
 import com.antelopee.foliokey.ffi.vaultExists
 import com.antelopee.foliokey.security.BiometricHelper
+import com.antelopee.foliokey.security.CrashLogHandler
 import com.antelopee.foliokey.security.KeystoreVault
 import com.antelopee.foliokey.security.SecureClipboard
 import com.antelopee.foliokey.security.SyncPeerRepository
@@ -46,6 +51,9 @@ import com.antelopee.foliokey.sync.QrRouteResult
 import com.antelopee.foliokey.sync.QrUriRouter
 import com.antelopee.foliokey.sync.SyncPresenceManager
 import com.antelopee.foliokey.ui.screens.detectEncryptedAegisJson
+import com.antelopee.foliokey.update.UpdateCheckResult
+import com.antelopee.foliokey.update.UpdateChecker
+import com.antelopee.foliokey.update.UpdateUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -69,6 +77,7 @@ import java.security.GeneralSecurityException
 import java.security.ProviderException
 import java.util.Arrays
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -154,7 +163,12 @@ data class VaultUiState(
     val isPairing: Boolean = false,
     val pendingPairing: PendingPairingConfirmation? = null,
     val prefillEntryInput: FfiEntryInput? = null,
-)
+    val updateCheckState: UpdateUiState = UpdateUiState.Idle,
+    val crashLogSizeBytes: Long = 0L,
+) {
+    val hasAvailableUpdate: Boolean
+        get() = updateCheckState is UpdateUiState.UpdateAvailable
+}
 
 class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -194,6 +208,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private var lastToastAtElapsed: Long = 0L
     private val revealJobs = mutableMapOf<String, Job>()
     private val peerSyncSlots = ConcurrentHashMap<String, PeerSyncSlot>()
+    private val updateCheckInFlight = AtomicBoolean(false)
+    @Volatile
+    private var autoUpdateCheckScheduled: Boolean = false
+    @Volatile
+    private var autoUpdateRequestStarted: Boolean = false
+    private var autoUpdateCheckJob: Job? = null
 
     private var backgroundedAtElapsed: Long? = null
     private var lastInteractionElapsed: Long = SystemClock.elapsedRealtime()
@@ -317,10 +337,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 val currentSettings = runCatching {
                     settingsRepository.settingsFlow.first()
                 }.getOrDefault(AppSettings())
-                val (exists, hasSecret) = withContext(Dispatchers.IO) {
+                val (exists, hasSecret, crashLogSize) = withContext(Dispatchers.IO) {
                     val vExists = runCatching { vaultExists(vaultDir.absolutePath) }.getOrDefault(false)
                     val sExists = runCatching { keystoreVault.hasQuickUnlockSecret() }.getOrDefault(false)
-                    vExists to sExists
+                    val cSize = runCatching { CrashLogHandler.getStatusSizeBytes(appContext) }.getOrDefault(0L)
+                    Triple(vExists, sExists, cSize)
                 }
                 hasVaultFile = exists
                 val bioAvailable = runCatching { BiometricHelper.canAuthenticate(appContext) }.getOrDefault(false)
@@ -332,8 +353,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         globalMasked = currentSettings.hideCodesByDefault,
                         biometricAvailable = bioAvailable,
                         quickUnlockReady = exists && currentSettings.biometricUnlockEnabled && bioAvailable && hasSecret,
+                        crashLogSizeBytes = crashLogSize,
                     )
                 }
+                maybeScheduleAutoUpdateCheck(currentSettings)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -403,11 +426,17 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             updatePresenceState()
         }
         refreshBiometricCapability()
+        maybeScheduleAutoUpdateCheck(_uiState.value.settings)
     }
 
     fun onAppBackgrounded() {
         isForeground = false
         backgroundedAtElapsed = SystemClock.elapsedRealtime()
+        if (!autoUpdateRequestStarted) {
+            autoUpdateCheckJob?.cancel()
+            autoUpdateCheckJob = null
+            autoUpdateCheckScheduled = false
+        }
         syncPresenceManager.stopAll()
         lanDiscoveryManager.stopAll()
         clearTransientUiStates()
@@ -440,6 +469,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun armExternalExemption(durationMs: Long = PICKER_EXEMPTION_MS) {
         onUserInteraction()
         pickerExemptUntilElapsed = SystemClock.elapsedRealtime() + durationMs
+    }
+
+    fun clearExternalExemption() {
+        pickerExemptUntilElapsed = 0L
     }
 
     fun prepareImportPicker(kind: PendingPickerKind) {
@@ -1491,6 +1524,155 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         onUserInteraction()
         clearFocus()
         launchSettingUpdate { settingsRepository.setTapBehavior(behavior) }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        onUserInteraction()
+        launchSettingUpdate { settingsRepository.setAutoCheckUpdates(enabled) }
+    }
+
+    private fun maybeScheduleAutoUpdateCheck(settings: AppSettings) {
+        if (!settings.autoCheckUpdates ||
+            autoUpdateRequestStarted ||
+            autoUpdateCheckScheduled ||
+            !isForeground
+        ) {
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val elapsed = nowMs - settings.lastUpdateCheckEpochMs
+        if (settings.lastUpdateCheckEpochMs > 0L && elapsed in 0L until AUTO_UPDATE_CHECK_INTERVAL_MS) {
+            return
+        }
+        autoUpdateCheckScheduled = true
+        autoUpdateCheckJob?.cancel()
+        autoUpdateCheckJob = safeLaunch {
+            try {
+                delay(AUTO_UPDATE_CHECK_DELAY_MS)
+                if (!isForeground || !_uiState.value.settings.autoCheckUpdates) {
+                    autoUpdateCheckScheduled = false
+                    return@safeLaunch
+                }
+                if (autoUpdateRequestStarted) return@safeLaunch
+                autoUpdateRequestStarted = true
+                performUpdateCheck(manual = false, onUpdateFound = {})
+            } catch (ce: CancellationException) {
+                if (!autoUpdateRequestStarted) {
+                    autoUpdateCheckScheduled = false
+                }
+                throw ce
+            } finally {
+                autoUpdateCheckJob = null
+            }
+        }
+    }
+
+    fun checkForUpdatesManually(onUpdateFound: () -> Unit = {}) {
+        onUserInteraction()
+        autoUpdateRequestStarted = true
+        autoUpdateCheckJob?.cancel()
+        autoUpdateCheckJob = null
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
+        safeLaunch {
+            try {
+                performUpdateCheckInternal(manual = true, onUpdateFound = onUpdateFound)
+            } finally {
+                updateCheckInFlight.set(false)
+            }
+        }
+    }
+
+    private suspend fun performUpdateCheck(manual: Boolean, onUpdateFound: () -> Unit) {
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
+        try {
+            performUpdateCheckInternal(manual = manual, onUpdateFound = onUpdateFound)
+        } finally {
+            updateCheckInFlight.set(false)
+        }
+    }
+
+    private suspend fun performUpdateCheckInternal(manual: Boolean, onUpdateFound: () -> Unit) {
+        if (manual) {
+            _uiState.update { it.copy(updateCheckState = UpdateUiState.Checking) }
+        }
+        val result = withContext(Dispatchers.IO) {
+            UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+        }
+        when (result) {
+            is UpdateCheckResult.UpToDate -> {
+                runCatching { settingsRepository.setLastUpdateCheckEpochMs(System.currentTimeMillis()) }
+                _uiState.update {
+                    it.copy(updateCheckState = UpdateUiState.UpToDate(result.currentVersion))
+                }
+                if (manual) {
+                    showToast("已是最新版本 v${result.currentVersion}", ToastKind.SUCCESS)
+                }
+            }
+
+            is UpdateCheckResult.UpdateAvailable -> {
+                runCatching { settingsRepository.setLastUpdateCheckEpochMs(System.currentTimeMillis()) }
+                _uiState.update {
+                    it.copy(
+                        updateCheckState = UpdateUiState.UpdateAvailable(
+                            currentVersion = result.currentVersion,
+                            release = result.release,
+                        ),
+                    )
+                }
+                if (manual) {
+                    onUpdateFound()
+                }
+            }
+
+            is UpdateCheckResult.Error -> {
+                if (manual) {
+                    _uiState.update { it.copy(updateCheckState = UpdateUiState.Error(result.message)) }
+                    showToast(result.message, ToastKind.ERROR)
+                }
+            }
+        }
+    }
+
+    fun refreshCrashLogStatus() {
+        safeLaunch {
+            val size = withContext(Dispatchers.IO) {
+                CrashLogHandler.getStatusSizeBytes(appContext)
+            }
+            _uiState.update { it.copy(crashLogSizeBytes = size) }
+        }
+    }
+
+    suspend fun loadCrashLogSnapshot(): CrashLogHandler.CrashLogSnapshot =
+        withContext(Dispatchers.IO) {
+            CrashLogHandler.readLog(appContext)
+        }
+
+    fun clearCrashLog(onCleared: () -> Unit = {}) {
+        onUserInteraction()
+        safeLaunch {
+            withContext(Dispatchers.IO) {
+                CrashLogHandler.clearLog(appContext)
+            }
+            _uiState.update { it.copy(crashLogSizeBytes = 0L) }
+            showToast("已清空崩溃日志", ToastKind.INFO)
+            onCleared()
+        }
+    }
+
+    fun copyPlainText(label: String, text: String, successToast: String) {
+        onUserInteraction()
+        if (text.isBlank()) return
+        try {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (cm == null) {
+                showToast("当前系统剪贴板不可用", ToastKind.ERROR)
+                return
+            }
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+            showToast(successToast, ToastKind.SUCCESS)
+        } catch (_: RuntimeException) {
+            showToast("复制失败，请稍后重试", ToastKind.ERROR)
+        }
     }
 
     fun swapVisibleEntriesInMemory(
@@ -2608,6 +2790,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         peerSyncSlots.clear()
         otpTickerJob?.cancel()
         inactivityTickerJob?.cancel()
+        autoUpdateCheckJob?.cancel()
         copiedBadgeJob?.cancel()
         toastJob?.cancel()
         focusJob?.cancel()
@@ -2634,5 +2817,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         private const val TOAST_DEFAULT_DURATION_MS = 2_200L
         private const val TOAST_ERROR_DURATION_MS = 4_200L
         private const val TOAST_DEDUPE_MS = 600L
+        private const val AUTO_UPDATE_CHECK_DELAY_MS = 3_000L
+        private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1_000L
     }
 }

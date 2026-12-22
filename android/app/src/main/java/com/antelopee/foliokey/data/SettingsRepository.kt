@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -49,6 +50,8 @@ class SettingsRepository(private val context: Context) {
             tapBehavior = TapBehavior.fromKey(prefs[KEY_TAP_BEHAVIOR]),
             entryOrder = OrderingUtils.decodeEntryOrder(prefs[KEY_ENTRY_ORDER]),
             folderOrder = OrderingUtils.decodeFolderOrder(prefs[KEY_FOLDER_ORDER]),
+            autoCheckUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: false,
+            lastUpdateCheckEpochMs = prefs[KEY_LAST_UPDATE_CHECK_EPOCH_MS] ?: 0L,
         )
     }
 
@@ -156,6 +159,14 @@ class SettingsRepository(private val context: Context) {
         updatePref(KEY_FOLDER_ORDER, OrderingUtils.encodeFolderOrder(orderMap))
     }
 
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        updatePref(KEY_AUTO_CHECK_UPDATES, enabled)
+    }
+
+    suspend fun setLastUpdateCheckEpochMs(epochMs: Long) {
+        updatePref(KEY_LAST_UPDATE_CHECK_EPOCH_MS, epochMs.coerceAtLeast(0L))
+    }
+
     suspend fun setOrders(
         entryOrder: List<String>? = null,
         folderOrder: Map<String, List<String>>? = null,
@@ -200,6 +211,8 @@ class SettingsRepository(private val context: Context) {
         private val KEY_TAP_BEHAVIOR = stringPreferencesKey("tap_behavior")
         private val KEY_ENTRY_ORDER = stringPreferencesKey("entry_order")
         private val KEY_FOLDER_ORDER = stringPreferencesKey("folder_order")
+        private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        private val KEY_LAST_UPDATE_CHECK_EPOCH_MS = longPreferencesKey("last_update_check_epoch_ms")
 
         fun defaultLocalDeviceName(): String {
             val manufacturer = Build.MANUFACTURER?.trim().orEmpty()

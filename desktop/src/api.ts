@@ -3,6 +3,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
   CopyOtpResultDto,
+  CrashLogStatusDto,
   DesktopOtpSnapshot,
   ImportConflictPolicy,
   ImportSummary,
@@ -12,6 +13,7 @@ import type {
   SyncStatusDto,
   ThemeMode,
   TrustedPeerDto,
+  UpdateCheckResultDto,
   UpdateSettingsPayload,
   VaultEntry,
   VaultStatusDto,
@@ -257,6 +259,26 @@ export function revokeTrustedPeer(
 
 export function triggerPeerSync(peerDeviceId: string): Promise<void> {
   return invoke("trigger_peer_sync_cmd", { peerDeviceId });
+}
+
+export function checkForUpdates(): Promise<UpdateCheckResultDto> {
+  return invoke("check_for_updates");
+}
+
+export function openAllowedUrl(url: string): Promise<void> {
+  return invoke("open_allowed_url", { url });
+}
+
+export function getCrashLogStatus(): Promise<CrashLogStatusDto> {
+  return invoke("get_crash_log_status");
+}
+
+export function openCrashLogDir(): Promise<string> {
+  return invoke("open_crash_log_dir");
+}
+
+export function clearCrashLog(): Promise<CrashLogStatusDto> {
+  return invoke("clear_crash_log");
 }
 
 export async function pickAegisImportFile(): Promise<string | null> {
