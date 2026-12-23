@@ -102,13 +102,21 @@ FolioKey/
 
 完整的密码学清单、明确的安全边界与威胁模型及漏洞私密披露流程请参阅 **[SECURITY.md](./SECURITY.md)**。
 
+### 网络行为与权限说明
+
+| 用途            | 触发时机                                  | 目标范围                                                     | 默认状态与开关                                               |
+| :-------------- | :---------------------------------------- | :----------------------------------------------------------- | :----------------------------------------------------------- |
+| **局域网同步**  | 仅在启用同步或配对时                      | 仅限私有局域网子网设备（开启自动发现时使用 `mDNS`；Android 零入站监听端口） | 显式开启/配对后生效                                          |
+| **检查更新**    | 默认仅手动点击触发（禁用重定向与 Cookie） | 仅向 GitHub Releases API（`api.github.com`）发起只读请求     | 自动每日检查**默认关闭**；Android 不申请 `REQUEST_INSTALL_PACKAGES` |
+| **遥测 / 云端** | 从不                                      | 无（零统计、零账号、零自建后端）                             | 始终无                                                       |
+
 ---
 
 ## 下载与安装
 
 预编译安装包与校验清单发布于 **[GitHub Releases（最新版）](https://github.com/Antelope-E/FolioKey/releases/latest)**：
 
-- **Windows（`x64`）**：便携单文件 `.exe`（依赖系统内置 WebView2 Runtime）。**提示**：当前未购买 Authenticode 代码签名证书，首次运行可能触发 Windows SmartScreen 拦截提示；建议在运行前对照 `SHA256SUMS.txt` 校验文件下载完整性。
+- **Windows（`x64`）**：便携单文件 `.exe`（依赖 Microsoft Edge WebView2 Runtime）。**提示**：当前未购买 Authenticode 代码签名证书，首次运行可能触发 Windows SmartScreen 拦截提示；建议在运行前对照 `SHA256SUMS.txt` 校验文件下载完整性。
 - **Android（`arm64-v8a`）**：正式发布签名 `.apk`（兼容 Android 8.0 / API 26 及以上，签名证书 `CN=Antelope-E, O=FolioKey`）。
 
 ---
@@ -193,6 +201,9 @@ cd android
 ## 已知限制
 
 - **支持平台范围**：当前仅支持 **Windows x64** 与 **Android `arm64-v8a`**，暂不支持 iOS、macOS 与 Linux。
+- **无云同步与找回机制**：全部数据仅存本地；若忘记主密码且无其他已解锁设备或独立备份，保险库无法恢复。
+- **审计与签名状态**：尚未经过独立第三方安全审计；Windows 便携 `.exe` 未做 Authenticode 商业代码签名（运行前请对照 `SHA256SUMS.txt` 校验）。
+- **导入来源与单向迁移**：导入导出主要围绕 Aegis JSON 备份与 `otpauth://` 链接；老版本保险库保留原 `scrypt (N = 32,768)` 直至修改主密码，`FKSM\x02` 同步元数据与 Windows DPAPI `v2` 快捷解锁均为单向迁移。
 - **局域网同步网络条件**：双端需位于同一可互通私有局域网子网；开启自动发现时，mDNS 广播会在局域网内暴露设备在线状态。
 
 ---
@@ -214,3 +225,9 @@ cd android
 
 - **源码开源协议**：本项目源码基于 **GNU General Public License v3.0 only（`GPL-3.0-only`）** 开源，完整条款见 [LICENSE](./LICENSE)。
 - **商标与品牌保留声明**：依据 GNU GPL v3.0 第 7(e) 条，`FolioKey` 品牌名称与官方图标资产保留所有权利（All Rights Reserved），不包含在 GPL 代码授权范围内；非官方修改版再分发时须更换应用名、图标与包名，详情请参阅 **[TRADEMARK.md](./TRADEMARK.md)**。
+
+---
+
+## 社区与致谢
+
+- 感谢 **[LINUX DO](https://linux.do/)** 社区的交流、反馈与协议审查建议。

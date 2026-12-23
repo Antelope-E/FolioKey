@@ -102,13 +102,21 @@ FolioKey/
 
 For the complete cryptographic inventory, explicit security boundaries and threat model, and private vulnerability reporting instructions, read **[SECURITY.md](./SECURITY.md)**.
 
+### Network Behavior & Permissions
+
+| Purpose               | When It Connects                                  | Destination / Scope                                          | Default & Control                                            |
+| :-------------------- | :------------------------------------------------ | :----------------------------------------------------------- | :----------------------------------------------------------- |
+| **LAN Sync**          | Only when LAN sync or pairing is enabled          | Private subnet peers only (`mDNS` discovery when enabled; Android opens no listening port) | Off until explicitly enabled / paired                        |
+| **Update Check**      | Manual click by default (no redirects or cookies) | Read-only requests to GitHub Releases API (`api.github.com`) | Optional daily auto-check **off by default**; Android has no `REQUEST_INSTALL_PACKAGES` |
+| **Telemetry / Cloud** | Never                                             | None (zero analytics, accounts, or backend servers)          | Always none                                                  |
+
 ---
 
 ## Download
 
 Prebuilt binaries and checksums are published on **[GitHub Releases (Latest)](https://github.com/Antelope-E/FolioKey/releases/latest)**:
 
-- **Windows (`x64`)**: Portable single-file `.exe` (requires built-in WebView2 Runtime). **Note:** The Windows binary is currently **not Authenticode code-signed**, so first launch may trigger a Windows SmartScreen prompt. Always verify download integrity against `SHA256SUMS.txt` before running.
+- **Windows (`x64`)**: Portable single-file `.exe` (requires Microsoft Edge WebView2 Runtime). **Note:** The Windows binary is currently **not Authenticode code-signed**, so first launch may trigger a Windows SmartScreen prompt. Always verify download integrity against `SHA256SUMS.txt` before running.
 - **Android (`arm64-v8a`)**: Release-signed `.apk` compatible with Android 8.0 (API 26) and above (signing certificate `CN=Antelope-E, O=FolioKey`).
 
 ---
@@ -193,6 +201,9 @@ cd android
 ## Known Limitations
 
 - **Supported Platforms**: Currently supports **Windows x64** and **Android `arm64-v8a`** only; iOS, macOS, and Linux are not currently supported.
+- **No Cloud Sync or Password Recovery**: All data stays local. If you forget the master password and have no unlocked device or backup, the encrypted vault cannot be recovered.
+- **Security Audit & Signing**: Not yet independently audited; the Windows portable `.exe` is not Authenticode code-signed (verify `SHA256SUMS.txt` before running).
+- **Import Sources & Migration**: Imports focus on Aegis JSON backups and `otpauth://` URIs. Existing `v0.3.x` / `v0.4.0` vaults retain `scrypt (N = 32,768)` until you change your master password; `FKSM\x02` sync metadata and Windows DPAPI `v2` migrations are one-way.
 - **LAN Sync Network Scope**: Both devices must reside on the same mutually reachable private subnet. When automatic LAN discovery is enabled, `mDNS` broadcasts advertise device online presence to hosts on the local network.
 
 ---
@@ -214,3 +225,9 @@ See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes.
 
 - **Source Code License:** FolioKey is free software licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [LICENSE](./LICENSE).
 - **Trademark & Brand Notice:** Pursuant to GNU GPL v3.0 Section 7(e), the `FolioKey` name and official icon assets are All Rights Reserved and are excluded from the GPLv3 code license. Unofficial modified redistributions must use a distinct name, artwork, and package identifier — see **[TRADEMARK.md](./TRADEMARK.md)**.
+
+---
+
+## Community & Acknowledgments
+
+- Thanks to the **[LINUX DO](https://linux.do/)** community for discussion, testing feedback, and peer review of this project.
