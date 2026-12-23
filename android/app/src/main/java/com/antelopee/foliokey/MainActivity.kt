@@ -117,6 +117,13 @@ class MainActivity : FragmentActivity() {
         super.onStop()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            viewModel.onWindowFocused()
+        }
+    }
+
     override fun onUserInteraction() {
         super.onUserInteraction()
         viewModel.onUserInteraction()
@@ -161,8 +168,10 @@ private fun FolioKeyAppRoot(
     }
 
     var showAegisTransfer by rememberSaveable { mutableStateOf(false) }
-    var showEditorSheet by remember { mutableStateOf(false) }
-    var editingEntry by remember { mutableStateOf<FfiVaultEntry?>(null) }
+    val editingEntry = remember(uiState.editingEntryUuid, uiState.entries) {
+        val targetUuid = uiState.editingEntryUuid ?: return@remember null
+        uiState.entries.firstOrNull { it.uuid == targetUuid }
+    }
     var qrResetNonce by remember { mutableIntStateOf(0) }
 
     var hasCameraPermission by remember {
@@ -193,8 +202,7 @@ private fun FolioKeyAppRoot(
                 if (currentRoute == AppRoutes.QR_ADD || currentRoute == AppRoutes.QR_PAIR) {
                     popRoute()
                 }
-                editingEntry = null
-                showEditorSheet = true
+                viewModel.openNewEntryEditor(clearPrefill = false)
             },
             onPairingReady = {
                 if (currentRoute == AppRoutes.QR_ADD || currentRoute == AppRoutes.QR_PAIR) {
@@ -217,8 +225,7 @@ private fun FolioKeyAppRoot(
                 if (currentRoute == AppRoutes.QR_ADD || currentRoute == AppRoutes.QR_PAIR) {
                     popRoute()
                 }
-                editingEntry = null
-                showEditorSheet = true
+                viewModel.openNewEntryEditor(clearPrefill = false)
             },
             onPairingReady = {
                 if (currentRoute == AppRoutes.QR_ADD || currentRoute == AppRoutes.QR_PAIR) {
@@ -358,9 +365,8 @@ private fun FolioKeyAppRoot(
         if (uiState.lockState != LockState.UNLOCKED) {
             resetToMain()
             showAegisTransfer = false
-            showEditorSheet = false
-            editingEntry = null
-            viewModel.clearPrefillEntryInput()
+            viewModel.closeEntryEditor()
+            viewModel.clearWorkspaceImportSummary()
             viewModel.dismissPendingPairing()
         }
     }
@@ -406,9 +412,13 @@ private fun FolioKeyAppRoot(
                     quickUnlockReady = uiState.quickUnlockReady,
                     isBusy = uiState.isBusy,
                     authError = uiState.authError,
+                    pendingSyncMetaRebuildPrompt = uiState.pendingSyncMetaRebuildPrompt,
+                    flagSecureEnabled = uiState.settings.flagSecureEnabled,
                     onClearError = viewModel::clearAuthError,
                     onUnlockWithPassword = viewModel::unlockWithPassword,
                     onTriggerBiometric = { viewModel.unlockWithBiometric(activity) },
+                    onConfirmRebuildSyncMeta = viewModel::confirmRebuildSyncMetaAndUnlock,
+                    onDismissRebuildSyncMeta = viewModel::dismissSyncMetaRebuildPrompt,
                 )
             }
 
@@ -543,10 +553,7 @@ private fun FolioKeyAppRoot(
                             onDiscardEntryOrder = viewModel::discardPendingEntryOrder,
                             onCommitSiblingFolderOrder = viewModel::commitSiblingFolderOrder,
                             onAddEntry = {
-                                viewModel.clearFocus()
-                                viewModel.clearPrefillEntryInput()
-                                editingEntry = null
-                                showEditorSheet = true
+                                viewModel.openNewEntryEditor(clearPrefill = true)
                             },
                             onOpenQrScannerForAdd = {
                                 viewModel.clearFocus()
@@ -557,10 +564,7 @@ private fun FolioKeyAppRoot(
                                 handleUriResult(uriText, fromScanner = false)
                             },
                             onEditEntry = { entry ->
-                                viewModel.clearFocus()
-                                viewModel.clearPrefillEntryInput()
-                                editingEntry = entry
-                                showEditorSheet = true
+                                viewModel.openEditEntryEditor(entry.uuid)
                             },
                             onExportEntryQr = viewModel::openEntryQr,
                             onDeleteEntry = viewModel::deleteEntry,
@@ -583,7 +587,7 @@ private fun FolioKeyAppRoot(
                     }
                 }
 
-                if (showEditorSheet) {
+                if (uiState.showEditorSheet) {
                     val suggestedFolders = remember(uiState.folderTree) {
                         collectFolderPaths(uiState.folderTree?.roots.orEmpty())
                     }
@@ -598,15 +602,11 @@ private fun FolioKeyAppRoot(
                         onParseOtpauthUri = viewModel::parseOtpauthPreview,
                         onSave = { uuid, input ->
                             viewModel.saveEntry(uuid, input) {
-                                showEditorSheet = false
-                                editingEntry = null
-                                viewModel.clearPrefillEntryInput()
+                                viewModel.closeEntryEditor()
                             }
                         },
                         onDismiss = {
-                            showEditorSheet = false
-                            editingEntry = null
-                            viewModel.clearPrefillEntryInput()
+                            viewModel.closeEntryEditor()
                         },
                     )
                 }
@@ -626,6 +626,7 @@ private fun FolioKeyAppRoot(
                         onClearImportError = viewModel::clearAegisImportError,
                         onRunImport = { importPwd, overwrite ->
                             viewModel.runWorkspaceAegisImport(importPwd, overwrite) {
+                                viewModel.clearWorkspaceImportSummary()
                                 showAegisTransfer = false
                             }
                         },
@@ -633,6 +634,7 @@ private fun FolioKeyAppRoot(
                         onDismiss = {
                             viewModel.clearAegisImportError()
                             viewModel.wipeWorkspaceImportBuffer()
+                            viewModel.clearWorkspaceImportSummary()
                             showAegisTransfer = false
                         },
                     )
@@ -701,14 +703,24 @@ private fun FolioKeyAppRoot(
     }
 }
 
+private const val MAX_FOLDER_TRAVERSAL_DEPTH = 16
+
 private fun collectFolderPaths(nodes: List<FfiFolderNode>): List<String> {
+    if (nodes.isEmpty()) return emptyList()
     val out = mutableListOf<String>()
-    fun walk(list: List<FfiFolderNode>) {
-        list.forEach { node ->
-            out.add(node.fullPath)
-            walk(node.children)
+    val stack = ArrayDeque<Pair<FfiFolderNode, Int>>()
+    for (i in nodes.lastIndex downTo 0) {
+        stack.addLast(nodes[i] to 0)
+    }
+    while (stack.isNotEmpty()) {
+        val (node, depth) = stack.removeLast()
+        out.add(node.fullPath)
+        if (depth < MAX_FOLDER_TRAVERSAL_DEPTH && node.children.isNotEmpty()) {
+            val nextDepth = depth + 1
+            for (i in node.children.lastIndex downTo 0) {
+                stack.addLast(node.children[i] to nextDepth)
+            }
         }
     }
-    walk(nodes)
     return out
 }

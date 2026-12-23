@@ -13,6 +13,7 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReference
 
 object QrImageDecoder {
 
@@ -38,12 +39,19 @@ object QrImageDecoder {
         width: Int,
         height: Int,
         reader: MultiFormatReader,
+        reusableBuffer: AtomicReference<ByteArray?>? = null,
     ): String? {
         if (width <= 0 || height <= 0 || rowStride < width) return null
         val totalPixelsLong = width.toLong() * height.toLong()
         if (totalPixelsLong <= 0L || totalPixelsLong > Int.MAX_VALUE.toLong()) return null
 
-        val packed = ByteArray(totalPixelsLong.toInt())
+        val needed = totalPixelsLong.toInt()
+        val cached = reusableBuffer?.get()
+        val packed = if (cached != null && cached.size == needed) {
+            cached
+        } else {
+            ByteArray(needed).also { reusableBuffer?.set(it) }
+        }
         val src = yBuffer.duplicate()
         src.rewind()
         val limit = src.limit()

@@ -15,6 +15,7 @@ import {
   pickAegisImportFile,
   probeAegisFile,
   unlockVault,
+  unlockVaultRebuildSyncMeta,
   unlockVaultWithDpapi,
 } from "../api";
 import type { VaultStatusDto } from "../types";
@@ -54,6 +55,7 @@ export function OnboardingLockScreen({
   onToast,
 }: OnboardingLockScreenProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const rebuildInputRef = useRef<HTMLInputElement>(null);
   const isUninitialized = vaultStatus.status === "uninitialized";
   const [initMode, setInitMode] = useState<"create" | "aegis">("create");
 
@@ -62,7 +64,7 @@ export function OnboardingLockScreen({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const [enableQuickUnlock, setEnableQuickUnlock] = useState(true);
+  const [enableQuickUnlock, setEnableQuickUnlock] = useState(false);
 
   // Aegis initialization state
   const [aegisPath, setAegisPath] = useState("");
@@ -74,11 +76,17 @@ export function OnboardingLockScreen({
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [rebuildModalOpen, setRebuildModalOpen] = useState(false);
+  const [rebuildPassword, setRebuildPassword] = useState("");
+  const [rebuildError, setRebuildError] = useState<string | null>(null);
+  const [rebuilding, setRebuilding] = useState(false);
+  const probeSeqRef = useRef(0);
 
   const clearSecretFields = () => {
     setPassword("");
     setConfirmPassword("");
     setAegisPassword("");
+    setRebuildPassword("");
     setShowPassword(false);
     setShowConfirmPassword(false);
     setShowAegisPassword(false);
@@ -88,6 +96,9 @@ export function OnboardingLockScreen({
   useLayoutEffect(() => {
     const root = containerRef.current;
     return () => {
+      if (rebuildInputRef.current) {
+        rebuildInputRef.current.value = "";
+      }
       if (root) {
         const fields = root.querySelectorAll<
           HTMLInputElement | HTMLTextAreaElement
@@ -99,11 +110,25 @@ export function OnboardingLockScreen({
     };
   }, []);
 
+  // Wipe rebuild modal password DOM input when modal closes or component unmounts
+  useLayoutEffect(() => {
+    if (!rebuildModalOpen) {
+      return;
+    }
+    const input = rebuildInputRef.current;
+    return () => {
+      if (input) {
+        input.value = "";
+      }
+    };
+  }, [rebuildModalOpen]);
+
   useEffect(() => {
     return () => {
       setPassword("");
       setConfirmPassword("");
       setAegisPassword("");
+      setRebuildPassword("");
     };
   }, []);
 
@@ -126,7 +151,13 @@ export function OnboardingLockScreen({
         })
         .catch((err) => {
           if (!cancelled) {
-            setErrorMsg(`快捷解锁失败: ${String(err)}`);
+            const msg = String(err);
+            setErrorMsg(`快捷解锁失败: ${msg}`);
+            if (msg.includes("同步元数据已损坏")) {
+              setRebuildPassword("");
+              setRebuildError(null);
+              setRebuildModalOpen(true);
+            }
           }
         })
         .finally(() => {
@@ -175,7 +206,7 @@ export function OnboardingLockScreen({
       })
       .then((fn) => {
         if (disposed) {
-          fn();
+          Promise.resolve(fn()).catch(() => {});
         } else {
           unlisten = fn;
         }
@@ -185,15 +216,19 @@ export function OnboardingLockScreen({
     return () => {
       disposed = true;
       if (unlisten) {
-        unlisten();
+        Promise.resolve(unlisten()).catch(() => {});
       }
     };
   }, [isUninitialized]);
 
   async function handleSelectAegisPath(path: string) {
+    const seq = ++probeSeqRef.current;
     setErrorMsg(null);
     try {
       const probed = await probeAegisFile(path);
+      if (seq !== probeSeqRef.current) {
+        return;
+      }
       setAegisPath(path);
       setAegisFileName(probed.file_name);
       setAegisEncrypted(probed.encrypted);
@@ -201,6 +236,9 @@ export function OnboardingLockScreen({
         setAegisPassword("");
       }
     } catch (err) {
+      if (seq !== probeSeqRef.current) {
+        return;
+      }
       setAegisPath("");
       setAegisFileName("");
       setAegisEncrypted(null);
@@ -292,7 +330,13 @@ export function OnboardingLockScreen({
       clearSecretFields();
       onUnlocked(next);
     } catch (err) {
-      setErrorMsg(String(err));
+      const msg = String(err);
+      setErrorMsg(msg);
+      if (msg.includes("同步元数据已损坏")) {
+        setRebuildPassword(password);
+        setRebuildError(null);
+        setRebuildModalOpen(true);
+      }
     } finally {
       setBusy(false);
     }
@@ -306,9 +350,36 @@ export function OnboardingLockScreen({
       clearSecretFields();
       onUnlocked(next);
     } catch (err) {
-      setErrorMsg(String(err));
+      const msg = String(err);
+      setErrorMsg(msg);
+      if (msg.includes("同步元数据已损坏")) {
+        setRebuildPassword("");
+        setRebuildError(null);
+        setRebuildModalOpen(true);
+      }
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleConfirmRebuildSyncMeta(e: React.FormEvent) {
+    e.preventDefault();
+    setRebuildError(null);
+    if (!rebuildPassword) {
+      setRebuildError("请输入主密码以验证身份并重建同步元数据");
+      return;
+    }
+    setRebuilding(true);
+    try {
+      const next = await unlockVaultRebuildSyncMeta(rebuildPassword);
+      setRebuildModalOpen(false);
+      clearSecretFields();
+      onToast("info", "已归档损坏的同步元数据并完成重建解锁");
+      onUnlocked(next);
+    } catch (err) {
+      setRebuildError(String(err));
+    } finally {
+      setRebuilding(false);
     }
   }
 
@@ -697,6 +768,73 @@ export function OnboardingLockScreen({
           </form>
         )}
       </div>
+
+      {rebuildModalOpen && (
+        <div
+          onClick={() => {
+            if (!rebuilding) {
+              setRebuildModalOpen(false);
+              setRebuildPassword("");
+              setRebuildError(null);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4 fk-backdrop-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-xl border border-hairline bg-modal p-5 shadow-2xl space-y-3.5 fk-modal-in"
+          >
+            <h2 className="text-sm font-semibold text-ink">
+              归档并重建同步元数据
+            </h2>
+            <p className="text-xs text-inkSub leading-relaxed">
+              检测到本地同步元数据已损坏或与当前设备不匹配（常见于跨设备迁移）。确认后将归档损坏文件并从加密主库重建元数据；您的账号密钥不受影响，但此前未同步的删除记录可能需要重新核对。
+            </p>
+            <form onSubmit={handleConfirmRebuildSyncMeta} className="space-y-3">
+              <div>
+                <label className="block text-[11px] text-inkSub mb-1">
+                  验证主密码
+                </label>
+                <input
+                  ref={rebuildInputRef}
+                  type="password"
+                  autoFocus
+                  value={rebuildPassword}
+                  onChange={(e) => setRebuildPassword(e.target.value)}
+                  placeholder="输入主密码以继续"
+                  className="w-full rounded-lg border border-hairline bg-input px-3 py-2 text-xs text-ink placeholder-inkMuted focus:border-accent/60 focus:outline-none"
+                />
+              </div>
+              {rebuildError && (
+                <div className="rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger">
+                  {rebuildError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={rebuilding}
+                  onClick={() => {
+                    setRebuildModalOpen(false);
+                    setRebuildPassword("");
+                    setRebuildError(null);
+                  }}
+                  className="rounded-lg border border-hairline bg-card hover:bg-cardHover disabled:opacity-50 px-3.5 py-1.5 text-xs text-inkSub hover:text-ink transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={rebuilding}
+                  className="rounded-lg bg-accent hover:bg-accent/90 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white transition-colors"
+                >
+                  {rebuilding ? "正在重建…" : "确认归档并解锁"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

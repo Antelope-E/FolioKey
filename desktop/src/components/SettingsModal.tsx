@@ -102,6 +102,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const thresholdTimerRef = useRef<number | null>(null);
+  const thresholdPreviewRef = useRef<number>(settings.next_otp_threshold_secs);
   const closeTimerRef = useRef<number | null>(null);
   const [closing, setClosing] = useState(false);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -113,6 +114,7 @@ export function SettingsModal({
   const [thresholdPreview, setThresholdPreview] = useState<number>(
     settings.next_otp_threshold_secs
   );
+  thresholdPreviewRef.current = thresholdPreview;
   const [autoLockDraft, setAutoLockDraft] = useState<string>(
     String(settings.auto_lock_minutes)
   );
@@ -135,10 +137,28 @@ export function SettingsModal({
   }, [settings.auto_lock_minutes]);
 
   useEffect(() => {
+    if (activeTab !== "security") {
+      setOldPass("");
+      setNewPass("");
+      setConfirmPass("");
+      setPasswordSectionOpen(false);
+    }
+  }, [activeTab]);
+
+  const flushPendingThreshold = useCallback(() => {
+    if (thresholdTimerRef.current !== null) {
+      window.clearTimeout(thresholdTimerRef.current);
+      thresholdTimerRef.current = null;
+      onPatchSettings({ next_otp_threshold_secs: thresholdPreviewRef.current });
+    }
+  }, [onPatchSettings]);
+
+  const flushPendingThresholdRef = useRef(flushPendingThreshold);
+  flushPendingThresholdRef.current = flushPendingThreshold;
+
+  useEffect(() => {
     return () => {
-      if (thresholdTimerRef.current !== null) {
-        window.clearTimeout(thresholdTimerRef.current);
-      }
+      flushPendingThresholdRef.current();
       if (closeTimerRef.current !== null) {
         window.clearTimeout(closeTimerRef.current);
       }
@@ -154,8 +174,8 @@ export function SettingsModal({
     if (!root) {
       return;
     }
-    const fields = root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-      "input, textarea"
+    const fields = root.querySelectorAll<HTMLInputElement>(
+      'input[type="password"]'
     );
     for (const el of fields) {
       el.value = "";
@@ -166,6 +186,7 @@ export function SettingsModal({
     if (closing) {
       return;
     }
+    flushPendingThreshold();
     setOldPass("");
     setNewPass("");
     setConfirmPass("");
@@ -176,10 +197,13 @@ export function SettingsModal({
       closeTimerRef.current = null;
       onClose();
     }, 170);
-  }, [closing, onClose, onShortcutRecordingChange, wipeDomInputs]);
+  }, [closing, flushPendingThreshold, onClose, onShortcutRecordingChange, wipeDomInputs]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
       if (e.key === "Escape" && !isShortcutRecording) {
         e.preventDefault();
         handleClose();
@@ -191,14 +215,14 @@ export function SettingsModal({
     };
   }, [handleClose, isShortcutRecording]);
 
-  // DOM-level secret input wipe on forced unmount (`Esc` / `vault-locked`)
+  // DOM-level secret password input wipe on forced unmount (`Esc` / `vault-locked`)
   useLayoutEffect(() => {
     const root = containerRef.current;
     return () => {
       if (root) {
-        const fields = root.querySelectorAll<
-          HTMLInputElement | HTMLTextAreaElement
-        >("input, textarea");
+        const fields = root.querySelectorAll<HTMLInputElement>(
+          'input[type="password"]'
+        );
         for (const el of fields) {
           el.value = "";
         }
@@ -208,6 +232,7 @@ export function SettingsModal({
 
   function handleThresholdChange(nextVal: number) {
     const clamped = Math.max(3, Math.min(15, nextVal));
+    thresholdPreviewRef.current = clamped;
     setThresholdPreview(clamped);
     if (thresholdTimerRef.current !== null) {
       window.clearTimeout(thresholdTimerRef.current);
@@ -465,7 +490,7 @@ export function SettingsModal({
                 <div>
                   <div className="text-ink font-medium">排序方式</div>
                   <div className="text-[11px] text-inkMuted mt-0.5">
-                    「自定义拖拽」且无搜索词时支持卡片与左侧目录长按排序
+                    「自定义拖拽」且无搜索词时支持卡片长按排序；左侧目录随时支持长按排序
                   </div>
                 </div>
                 <SegmentedControl<SortMode>
@@ -545,6 +570,40 @@ export function SettingsModal({
                     onPatchSettings({ hide_codes_by_default })
                   }
                   label="解锁后默认隐藏验证码"
+                />
+              </div>
+
+              <div className="pt-3 border-t border-line/[0.08] flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-ink font-medium">防截屏与录屏</div>
+                  <div className="text-[11px] text-inkMuted mt-0.5">
+                    阻止截图软件或屏幕共享捕获窗口内容
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={settings.prevent_screen_capture}
+                  onChange={(prevent_screen_capture) =>
+                    onPatchSettings({ prevent_screen_capture })
+                  }
+                  label="防截屏与录屏"
+                />
+              </div>
+
+              <div className="pt-3 border-t border-line/[0.08] flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-ink font-medium">
+                    系统锁屏或休眠时自动锁定
+                  </div>
+                  <div className="text-[11px] text-inkMuted mt-0.5">
+                    按下 Win+L、切换用户或设备进入休眠时立即锁定保险库
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={settings.lock_on_system_lock}
+                  onChange={(lock_on_system_lock) =>
+                    onPatchSettings({ lock_on_system_lock })
+                  }
+                  label="系统锁屏或休眠时自动锁定"
                 />
               </div>
 
@@ -634,6 +693,9 @@ export function SettingsModal({
                     }}
                     onBlur={commitAutoLockDraft}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        return;
+                      }
                       if (e.key === "Enter") {
                         e.currentTarget.blur();
                       }

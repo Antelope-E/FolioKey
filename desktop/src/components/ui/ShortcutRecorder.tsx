@@ -95,6 +95,9 @@ export function ShortcutRecorder({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
 

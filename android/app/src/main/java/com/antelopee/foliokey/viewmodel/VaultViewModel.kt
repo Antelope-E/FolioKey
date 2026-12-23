@@ -7,6 +7,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.biometric.BiometricPrompt
@@ -40,12 +41,16 @@ import com.antelopee.foliokey.ffi.parseOtpauthUriPreview
 import com.antelopee.foliokey.ffi.vaultExists
 import com.antelopee.foliokey.security.BiometricHelper
 import com.antelopee.foliokey.security.CrashLogHandler
+import com.antelopee.foliokey.security.KeystoreTransientException
 import com.antelopee.foliokey.security.KeystoreVault
+import com.antelopee.foliokey.security.QuickUnlockDecryptResult
+import com.antelopee.foliokey.security.QuickUnlockPrepareResult
 import com.antelopee.foliokey.security.SecureClipboard
 import com.antelopee.foliokey.security.SyncPeerRepository
 import com.antelopee.foliokey.security.TrustedPeerUiModel
 import com.antelopee.foliokey.sync.DiscoveredLanDesktop
 import com.antelopee.foliokey.sync.LanDiscoveryManager
+import com.antelopee.foliokey.sync.LanEndpointCandidate
 import com.antelopee.foliokey.sync.QrImageDecoder
 import com.antelopee.foliokey.sync.QrRouteResult
 import com.antelopee.foliokey.sync.QrUriRouter
@@ -57,8 +62,10 @@ import com.antelopee.foliokey.update.UpdateUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +85,7 @@ import java.security.ProviderException
 import java.util.Arrays
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -163,6 +171,9 @@ data class VaultUiState(
     val isPairing: Boolean = false,
     val pendingPairing: PendingPairingConfirmation? = null,
     val prefillEntryInput: FfiEntryInput? = null,
+    val showEditorSheet: Boolean = false,
+    val editingEntryUuid: String? = null,
+    val pendingSyncMetaRebuildPrompt: Boolean = false,
     val updateCheckState: UpdateUiState = UpdateUiState.Idle,
     val crashLogSizeBytes: Long = 0L,
 ) {
@@ -180,13 +191,21 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         var pendingSilent: Boolean = true
         var lastVaultChangedSyncElapsed: Long = 0L
         var throttledJob: Job? = null
+        var activeSyncJob: Job? = null
+        var revoked: Boolean = false
     }
 
     private val appContext = application.applicationContext
     private val vaultDir = File(appContext.filesDir, "vault").apply { mkdirs() }
     private val settingsRepository = SettingsRepository(appContext)
     private val keystoreVault = KeystoreVault(appContext)
-    private val secureClipboard = SecureClipboard(appContext, viewModelScope)
+    private val secureClipboard = SecureClipboard(
+        context = appContext,
+        scope = viewModelScope,
+        onSavePending = { record -> settingsRepository.savePendingClipboardClear(record) },
+        onReadPending = { settingsRepository.readPendingClipboardClear() },
+        onClearPending = { settingsRepository.clearPendingClipboardClear() },
+    )
     private val syncPeerRepository = SyncPeerRepository(keystoreVault)
     private val lanDiscoveryManager = LanDiscoveryManager(appContext)
 
@@ -195,10 +214,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var session: FolioKeySession? = null
+    private val sessionEpoch = AtomicLong(0L)
+    private val authInFlight = AtomicBoolean(false)
     private var deviceId: String = ""
     private var hasVaultFile: Boolean = false
     private var otpTickerJob: Job? = null
     private var inactivityTickerJob: Job? = null
+    private var backgroundLockJob: Job? = null
     private var copiedBadgeJob: Job? = null
     private var toastJob: Job? = null
     private var focusJob: Job? = null
@@ -227,6 +249,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private var onboardingAegisBytes: ByteArray? = null
     private var workspaceAegisBytes: ByteArray? = null
     private var pendingExportPassword: String? = null
+    private var pendingSyncMetaRebuildPassword: ByteArray? = null
+
+    private class SafeImportReadException(message: String) : IOException(message)
 
     private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable is CancellationException) return@CoroutineExceptionHandler
@@ -243,8 +268,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun safeLaunch(
         context: CoroutineContext = EmptyCoroutineContext,
+        start: CoroutineStart = CoroutineStart.DEFAULT,
         block: suspend CoroutineScope.() -> Unit,
-    ): Job = viewModelScope.launch(coroutineExceptionHandler + context, block = block)
+    ): Job = viewModelScope.launch(coroutineExceptionHandler + context, start = start, block = block)
 
     private fun launchSettingUpdate(block: suspend () -> Unit) {
         safeLaunch {
@@ -337,8 +363,17 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 val currentSettings = runCatching {
                     settingsRepository.settingsFlow.first()
                 }.getOrDefault(AppSettings())
+                var ffiInitFailed = false
                 val (exists, hasSecret, crashLogSize) = withContext(Dispatchers.IO) {
-                    val vExists = runCatching { vaultExists(vaultDir.absolutePath) }.getOrDefault(false)
+                    val vExists = try {
+                        vaultExists(vaultDir.absolutePath)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        ffiInitFailed = true
+                        Log.e(TAG, "FFI init/vaultExists failed: ${t.javaClass.simpleName}")
+                        File(vaultDir, "vault.aegis.json").isFile
+                    }
                     val sExists = runCatching { keystoreVault.hasQuickUnlockSecret() }.getOrDefault(false)
                     val cSize = runCatching { CrashLogHandler.getStatusSizeBytes(appContext) }.getOrDefault(0L)
                     Triple(vExists, sExists, cSize)
@@ -353,6 +388,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         globalMasked = currentSettings.hideCodesByDefault,
                         biometricAvailable = bioAvailable,
                         quickUnlockReady = exists && currentSettings.biometricUnlockEnabled && bioAvailable && hasSecret,
+                        authError = if (ffiInitFailed) FFI_INIT_ERROR_MESSAGE else it.authError,
                         crashLogSizeBytes = crashLogSize,
                     )
                 }
@@ -361,9 +397,16 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 throw ce
             } catch (t: Throwable) {
                 Log.e(TAG, "Init vault state error: ${t.javaClass.simpleName}")
-                val exists = runCatching {
-                    withContext(Dispatchers.IO) { vaultExists(vaultDir.absolutePath) }
-                }.getOrDefault(false)
+                val exists = withContext(Dispatchers.IO) {
+                    try {
+                        vaultExists(vaultDir.absolutePath)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (ffiErr: Throwable) {
+                        Log.e(TAG, "FFI init/vaultExists failed: ${ffiErr.javaClass.simpleName}")
+                        File(vaultDir, "vault.aegis.json").isFile
+                    }
+                }
                 hasVaultFile = exists
                 _uiState.update {
                     it.copy(
@@ -376,7 +419,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun ensureResolvedDeviceId(): String {
-        val allowPrefixUpgrade = runCatching { syncPeerRepository.listPeers().isEmpty() }.getOrDefault(false)
+        val allowPrefixUpgrade = !keystoreVault.hasSyncPeersFile()
         return settingsRepository.ensureDeviceId(upgradeBareUuidIfAllowed = allowPrefixUpgrade)
             .also { deviceId = it }
     }
@@ -396,8 +439,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onWindowFocused() {
+        secureClipboard.onAppForegrounded()
+    }
+
     fun onAppForegrounded() {
         isForeground = true
+        backgroundLockJob?.cancel()
+        backgroundLockJob = null
         lastInteractionElapsed = SystemClock.elapsedRealtime()
         secureClipboard.onAppForegrounded()
 
@@ -431,7 +480,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppBackgrounded() {
         isForeground = false
-        backgroundedAtElapsed = SystemClock.elapsedRealtime()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        backgroundedAtElapsed = nowElapsed
         if (!autoUpdateRequestStarted) {
             autoUpdateCheckJob?.cancel()
             autoUpdateCheckJob = null
@@ -444,6 +494,37 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         otpTickerJob = null
         inactivityTickerJob?.cancel()
         inactivityTickerJob = null
+
+        wipePendingSyncMetaRebuildPassword()
+        val isPickerExempt = pickerExemptUntilElapsed > nowElapsed
+        val state = _uiState.value
+        if (!isPickerExempt) {
+            pendingExportPassword = null
+            _uiState.update {
+                it.copy(
+                    prefillEntryInput = null,
+                    pendingPairing = null,
+                    pendingSyncMetaRebuildPrompt = false,
+                    globalMasked = state.settings.hideCodesByDefault,
+                )
+            }
+            if (state.lockState == LockState.UNLOCKED && state.settings.autoLockMinutes > 0) {
+                val timeoutMs = state.settings.autoLockMinutes * 60_000L
+                val expectedEpoch = sessionEpoch.get()
+                backgroundLockJob?.cancel()
+                backgroundLockJob = safeLaunch {
+                    delay(timeoutMs)
+                    if (!isForeground &&
+                        sessionEpoch.get() == expectedEpoch &&
+                        _uiState.value.lockState == LockState.UNLOCKED
+                    ) {
+                        lockVault(silent = true)
+                    }
+                }
+            }
+        } else {
+            _uiState.update { it.copy(pendingSyncMetaRebuildPrompt = false) }
+        }
     }
 
     fun onUserInteraction() {
@@ -505,12 +586,25 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         val targetKind = pendingPickerKind
         pendingPickerKind = PendingPickerKind.NONE
 
+        if (targetKind == PendingPickerKind.NONE) {
+            if (uri != null) {
+                val msg = "应用已重新初始化，请重新选择备份文件"
+                if (_uiState.value.lockState == LockState.UNLOCKED) {
+                    showToast(msg, ToastKind.INFO)
+                } else {
+                    _uiState.update { it.copy(authError = msg) }
+                }
+            }
+            return
+        }
         if (uri == null || (targetKind != PendingPickerKind.ONBOARDING_AEGIS_IMPORT &&
                 targetKind != PendingPickerKind.WORKSPACE_AEGIS_IMPORT)
         ) {
             return
         }
 
+        val expectedEpoch = sessionEpoch.get()
+        val expectedLockState = _uiState.value.lockState
         safeLaunch {
             val readResult = withContext(Dispatchers.IO) {
                 runCatching {
@@ -523,6 +617,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             readResult.onSuccess { (displayName, bytes, encrypted) ->
+                if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != expectedLockState) {
+                    Arrays.fill(bytes, 0.toByte())
+                    return@onSuccess
+                }
                 if (targetKind == PendingPickerKind.ONBOARDING_AEGIS_IMPORT) {
                     wipeOnboardingImportBuffer()
                     onboardingAegisBytes = bytes
@@ -549,7 +647,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.onFailure { err ->
-                val msg = err.message ?: "读取文件失败"
+                if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != expectedLockState) {
+                    return@onFailure
+                }
+                val msg = if (err is SafeImportReadException && !err.message.isNullOrBlank()) {
+                    err.message.orEmpty()
+                } else {
+                    "读取备份文件失败，请重新选择有效文件"
+                }
                 if (targetKind == PendingPickerKind.ONBOARDING_AEGIS_IMPORT) {
                     _uiState.update { it.copy(authError = msg) }
                 } else {
@@ -562,32 +667,60 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun onExportTargetPicked(uri: Uri?, onExportDone: () -> Unit) {
         pickerExemptUntilElapsed = 0L
         lastInteractionElapsed = SystemClock.elapsedRealtime()
-        if (pendingPickerKind == PendingPickerKind.WORKSPACE_AEGIS_EXPORT) {
+        val wasExportPending = pendingPickerKind == PendingPickerKind.WORKSPACE_AEGIS_EXPORT
+        if (wasExportPending) {
             pendingPickerKind = PendingPickerKind.NONE
         }
         val exportPassword = pendingExportPassword
         pendingExportPassword = null
 
-        if (uri == null || exportPassword.isNullOrEmpty()) {
+        if (uri == null) {
+            return
+        }
+        if (!wasExportPending || exportPassword.isNullOrEmpty()) {
+            safeLaunch(Dispatchers.IO) {
+                runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+            }
+            showToast("导出会话已重置，请重新发起导出", ToastKind.INFO)
             return
         }
         val activeSession = session ?: run {
+            safeLaunch(Dispatchers.IO) {
+                runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+            }
             showToast("保险库未解锁", isError = true)
             return
         }
 
+        val expectedEpoch = sessionEpoch.get()
         safeLaunch {
             _uiState.update { it.copy(isBusy = true) }
             val result = withContext(Dispatchers.IO) {
                 var exportedBytes: ByteArray? = null
                 try {
+                    if (session !== activeSession || sessionEpoch.get() != expectedEpoch) {
+                        throw FfiException.VaultLocked()
+                    }
                     exportedBytes = activeSession.exportAegisEncryptedJson(exportPassword)
-                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                    val outStream = try {
+                        appContext.contentResolver.openOutputStream(uri, "wt")
+                    } catch (_: IllegalArgumentException) {
+                        appContext.contentResolver.openOutputStream(uri, "w")
+                    } catch (_: UnsupportedOperationException) {
+                        appContext.contentResolver.openOutputStream(uri, "w")
+                    } ?: throw IOException("无法打开导出文件输出流")
+                    outStream.use { out ->
                         out.write(exportedBytes)
                         out.flush()
-                    } ?: throw IOException("无法打开导出文件输出流")
+                    }
                     Result.success(Unit)
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) {
+                        runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+                    }
+                    throw ce
                 } catch (t: Throwable) {
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
                     Result.failure(t)
                 } finally {
                     exportedBytes?.let { Arrays.fill(it, 0.toByte()) }
@@ -600,6 +733,38 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 handleSessionError(err)
             }
+        }
+    }
+
+    fun clearWorkspaceImportSummary() {
+        if (_uiState.value.workspaceImportSummary != null) {
+            _uiState.update { it.copy(workspaceImportSummary = null) }
+        }
+    }
+
+    fun openNewEntryEditor(clearPrefill: Boolean = true) {
+        onUserInteraction()
+        clearFocus()
+        if (clearPrefill) {
+            clearPrefillEntryInput()
+        }
+        _uiState.update { it.copy(showEditorSheet = true, editingEntryUuid = null) }
+    }
+
+    fun openEditEntryEditor(uuid: String) {
+        onUserInteraction()
+        clearFocus()
+        clearPrefillEntryInput()
+        _uiState.update { it.copy(showEditorSheet = true, editingEntryUuid = uuid) }
+    }
+
+    fun closeEntryEditor() {
+        _uiState.update {
+            it.copy(
+                showEditorSheet = false,
+                editingEntryUuid = null,
+                prefillEntryInput = null,
+            )
         }
     }
 
@@ -639,6 +804,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(authError = "请输入主密码") }
             return
         }
+        if (!authInFlight.compareAndSet(false, true)) return
         safeLaunch {
             _uiState.update { it.copy(isBusy = true, authError = null) }
             try {
@@ -656,8 +822,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     settingsRepository.setBiometricUnlockEnabled(false)
                     showToast("保险库已创建")
                 }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isBusy = false) }
+                throw ce
             } catch (t: Throwable) {
+                Log.e(TAG, "Vault auth operation failed: ${t.javaClass.simpleName}")
                 _uiState.update { it.copy(isBusy = false, authError = mapErrorMessage(t)) }
+            } finally {
+                authInFlight.set(false)
             }
         }
     }
@@ -682,6 +854,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(aegisImportError = "该 Aegis 备份已加密，请输入对应的导出密码") }
             return
         }
+        if (!authInFlight.compareAndSet(false, true)) return
         safeLaunch {
             _uiState.update {
                 it.copy(
@@ -694,6 +867,19 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             var createdSession: FolioKeySession? = null
             val existingNamesBeforeCreate = withContext(Dispatchers.IO) {
                 vaultDir.list()?.toSet() ?: emptySet()
+            }
+            suspend fun rollbackCreatedVault() {
+                val toRollback = createdSession ?: return
+                createdSession = null
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { toRollback.lock() }
+                    runCatching { toRollback.close() }
+                    vaultDir.listFiles()?.forEach { file ->
+                        if (file.name !in existingNamesBeforeCreate) {
+                            file.deleteRecursively()
+                        }
+                    }
+                }
             }
             try {
                 val (newSession, summary) = withContext(Dispatchers.IO) {
@@ -715,19 +901,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     settingsRepository.setBiometricUnlockEnabled(false)
                     showToast("已建库并导入 ${summary.imported} 条账号")
                 }
+            } catch (ce: CancellationException) {
+                rollbackCreatedVault()
+                _uiState.update { it.copy(isBusy = false, isImportingAegis = false) }
+                throw ce
             } catch (t: Throwable) {
-                if (createdSession != null) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { createdSession?.lock() }
-                        runCatching { createdSession?.close() }
-                        createdSession = null
-                        vaultDir.listFiles()?.forEach { file ->
-                            if (file.name !in existingNamesBeforeCreate) {
-                                file.deleteRecursively()
-                            }
-                        }
-                    }
-                }
+                rollbackCreatedVault()
                 val errMsg = mapAegisImportError(
                     t = t,
                     isEncrypted = isEncrypted,
@@ -740,6 +919,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         aegisImportError = errMsg,
                     )
                 }
+            } finally {
+                authInFlight.set(false)
             }
         }
     }
@@ -749,6 +930,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(authError = "请输入主密码") }
             return
         }
+        if (!authInFlight.compareAndSet(false, true)) return
         safeLaunch {
             _uiState.update { it.copy(isBusy = true, authError = null) }
             try {
@@ -758,10 +940,83 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 hasVaultFile = true
                 attachUnlockedSession(opened)
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isBusy = false) }
+                throw ce
+            } catch (corrupt: FfiException.SyncMetaCorrupted) {
+                Log.w(TAG, "Sync meta corrupted on unlock: ${corrupt.javaClass.simpleName}")
+                storePendingSyncMetaRebuildPassword(password.toByteArray(Charsets.UTF_8))
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        authError = null,
+                        pendingSyncMetaRebuildPrompt = true,
+                    )
+                }
             } catch (t: Throwable) {
+                Log.e(TAG, "Vault auth operation failed: ${t.javaClass.simpleName}")
                 _uiState.update { it.copy(isBusy = false, authError = mapErrorMessage(t)) }
+            } finally {
+                authInFlight.set(false)
             }
         }
+    }
+
+    fun dismissSyncMetaRebuildPrompt() {
+        wipePendingSyncMetaRebuildPassword()
+        _uiState.update { it.copy(pendingSyncMetaRebuildPrompt = false) }
+    }
+
+    fun confirmRebuildSyncMetaAndUnlock() {
+        val pwdBytes = pendingSyncMetaRebuildPassword ?: run {
+            _uiState.update {
+                it.copy(
+                    pendingSyncMetaRebuildPrompt = false,
+                    authError = "恢复会话已过期，请重新输入主密码",
+                )
+            }
+            return
+        }
+        if (!authInFlight.compareAndSet(false, true)) return
+        pendingSyncMetaRebuildPassword = null
+        safeLaunch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    authError = null,
+                    pendingSyncMetaRebuildPrompt = false,
+                )
+            }
+            try {
+                val opened = withContext(Dispatchers.IO) {
+                    val password = String(pwdBytes, Charsets.UTF_8)
+                    val ensuredId = deviceId.ifBlank { ensureResolvedDeviceId() }
+                    FolioKeySession.openVaultRebuildSyncMeta(vaultDir.absolutePath, password, ensuredId)
+                }
+                hasVaultFile = true
+                attachUnlockedSession(opened)
+                showToast("同步元数据已归档并重建", ToastKind.INFO)
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isBusy = false) }
+                throw ce
+            } catch (t: Throwable) {
+                Log.e(TAG, "Rebuild sync meta failed: ${t.javaClass.simpleName}")
+                _uiState.update { it.copy(isBusy = false, authError = mapErrorMessage(t)) }
+            } finally {
+                Arrays.fill(pwdBytes, 0.toByte())
+                authInFlight.set(false)
+            }
+        }
+    }
+
+    private fun storePendingSyncMetaRebuildPassword(bytes: ByteArray) {
+        wipePendingSyncMetaRebuildPassword()
+        pendingSyncMetaRebuildPassword = bytes
+    }
+
+    private fun wipePendingSyncMetaRebuildPassword() {
+        pendingSyncMetaRebuildPassword?.let { Arrays.fill(it, 0.toByte()) }
+        pendingSyncMetaRebuildPassword = null
     }
 
     fun unlockWithBiometric(activity: FragmentActivity) {
@@ -772,99 +1027,170 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(authError = "当前设备未配置强生物识别，请使用主密码") }
             return
         }
+        if (!authInFlight.compareAndSet(false, true)) return
         safeLaunch {
-            val prepared = runCatching {
-                withContext(Dispatchers.IO) {
+            var handedOffToPrompt = false
+            try {
+                val prepareResult = withContext(Dispatchers.IO) {
                     keystoreVault.prepareQuickUnlockDecryptCipher()
                 }
-            }.getOrNull()
-            if (prepared == null) {
-                runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
+                val (decryptCipher, ciphertext) = when (prepareResult) {
+                    QuickUnlockPrepareResult.Missing,
+                    QuickUnlockPrepareResult.PermanentlyInvalidated -> {
+                        runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
+                        _uiState.update {
+                            it.copy(
+                                quickUnlockReady = false,
+                                authError = "生物识别凭据已失效（可能因指纹变更或密钥重置），请使用主密码解锁并在设置中重绑",
+                            )
+                        }
+                        return@safeLaunch
+                    }
+                    is QuickUnlockPrepareResult.TransientError -> {
+                        Log.w(TAG, "Quick unlock prepare transient: ${prepareResult.causeName}")
+                        _uiState.update {
+                            it.copy(authError = "系统安全模块暂时不可用，请重试或改用主密码解锁")
+                        }
+                        return@safeLaunch
+                    }
+                    is QuickUnlockPrepareResult.Ready -> prepareResult.cipher to prepareResult.ciphertext
+                }
+                if (!isActivitySafeForBiometric(activity)) {
+                    return@safeLaunch
+                }
+
+                BiometricHelper.authenticate(
+                    activity = activity,
+                    title = "解锁 FolioKey 保险库",
+                    subtitle = "验证强生物识别以解密本机硬件托管凭据",
+                    negativeButtonText = "改用主密码",
+                    cryptoObject = BiometricPrompt.CryptoObject(decryptCipher),
+                    onSuccess = { cryptoResult ->
+                        safeLaunch {
+                            var passwordBytes: ByteArray? = null
+                            var transferPasswordToRebuild = false
+                            try {
+                                _uiState.update { it.copy(isBusy = true, authError = null) }
+                                val activeCipher = cryptoResult?.cipher ?: decryptCipher
+                                val decryptResult = withContext(Dispatchers.IO) {
+                                    keystoreVault.decryptQuickUnlockWithAuthenticatedCipher(activeCipher, ciphertext)
+                                }
+                                val resolvedBytes = when (decryptResult) {
+                                    is QuickUnlockDecryptResult.Ok -> decryptResult.bytes
+                                    QuickUnlockDecryptResult.PermanentlyCorrupted -> {
+                                        runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
+                                        _uiState.update {
+                                            it.copy(
+                                                isBusy = false,
+                                                quickUnlockReady = false,
+                                                authError = "生物识别凭据校验失败并已归档，请使用主密码解锁",
+                                            )
+                                        }
+                                        return@safeLaunch
+                                    }
+                                    is QuickUnlockDecryptResult.TransientError -> {
+                                        Log.w(TAG, "Quick unlock decrypt transient: ${decryptResult.causeName}")
+                                        _uiState.update {
+                                            it.copy(
+                                                isBusy = false,
+                                                authError = "系统安全模块暂时不可用，请重试或改用主密码解锁",
+                                            )
+                                        }
+                                        return@safeLaunch
+                                    }
+                                }
+                                passwordBytes = resolvedBytes
+                                val opened = withContext(Dispatchers.IO) {
+                                    val password = String(resolvedBytes, Charsets.UTF_8)
+                                    val ensuredId = deviceId.ifBlank { ensureResolvedDeviceId() }
+                                    FolioKeySession.openVault(vaultDir.absolutePath, password, ensuredId)
+                                }
+                                hasVaultFile = true
+                                attachUnlockedSession(opened)
+                            } catch (ce: CancellationException) {
+                                _uiState.update { it.copy(isBusy = false) }
+                                throw ce
+                            } catch (corrupt: FfiException.SyncMetaCorrupted) {
+                                Log.w(TAG, "Sync meta corrupted on biometric unlock: ${corrupt.javaClass.simpleName}")
+                                val bytes = passwordBytes
+                                if (bytes != null) {
+                                    transferPasswordToRebuild = true
+                                    storePendingSyncMetaRebuildPassword(bytes)
+                                }
+                                _uiState.update {
+                                    it.copy(
+                                        isBusy = false,
+                                        authError = null,
+                                        pendingSyncMetaRebuildPrompt = bytes != null,
+                                    )
+                                }
+                            } catch (t: Throwable) {
+                                Log.e(TAG, "Vault auth operation failed: ${t.javaClass.simpleName}")
+                                if (t is FfiException.InvalidPassword) {
+                                    runCatching { withContext(Dispatchers.IO) { keystoreVault.clearQuickUnlockSecret() } }
+                                    runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
+                                }
+                                _uiState.update {
+                                    it.copy(
+                                        isBusy = false,
+                                        authError = if (t is FfiException.InvalidPassword) {
+                                            "托管凭据与当前主密码不匹配，请使用主密码解锁"
+                                        } else {
+                                            mapErrorMessage(t)
+                                        },
+                                    )
+                                }
+                            } finally {
+                                if (!transferPasswordToRebuild) {
+                                    passwordBytes?.let { Arrays.fill(it, 0.toByte()) }
+                                }
+                                authInFlight.set(false)
+                            }
+                        }
+                    },
+                    onError = { message ->
+                        authInFlight.set(false)
+                        _uiState.update { it.copy(authError = "生物识别失败：$message") }
+                    },
+                    onCancelled = {
+                        authInFlight.set(false)
+                        // Keep lock screen responsive for master password entry.
+                    },
+                )
+                handedOffToPrompt = true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e(TAG, "Biometric unlock launch failed: ${t.javaClass.simpleName}")
                 _uiState.update {
                     it.copy(
-                        quickUnlockReady = false,
-                        authError = "生物识别凭据已失效（可能因指纹变更或密钥重置），请使用主密码解锁并在设置中重绑",
+                        isBusy = false,
+                        authError = "无法启动生物识别验证，请重试或改用主密码解锁",
                     )
                 }
-                return@safeLaunch
+            } finally {
+                if (!handedOffToPrompt) {
+                    authInFlight.set(false)
+                }
             }
-            if (!isActivitySafeForBiometric(activity)) {
-                return@safeLaunch
-            }
-            val (decryptCipher, ciphertext) = prepared
-
-            BiometricHelper.authenticate(
-                activity = activity,
-                title = "解锁 FolioKey 保险库",
-                subtitle = "验证强生物识别以解密本机硬件托管凭据",
-                negativeButtonText = "改用主密码",
-                cryptoObject = BiometricPrompt.CryptoObject(decryptCipher),
-                onSuccess = { cryptoResult ->
-                    safeLaunch {
-                        _uiState.update { it.copy(isBusy = true, authError = null) }
-                        val activeCipher = cryptoResult?.cipher ?: decryptCipher
-                        val passwordBytes = runCatching {
-                            withContext(Dispatchers.IO) {
-                                keystoreVault.decryptQuickUnlockWithAuthenticatedCipher(activeCipher, ciphertext)
-                            }
-                        }.getOrNull()
-                        if (passwordBytes == null) {
-                            runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    quickUnlockReady = false,
-                                    authError = "生物识别凭据校验失败并已归档，请使用主密码解锁",
-                                )
-                            }
-                            return@safeLaunch
-                        }
-                        try {
-                            val opened = withContext(Dispatchers.IO) {
-                                val password = String(passwordBytes, Charsets.UTF_8)
-                                val ensuredId = deviceId.ifBlank { ensureResolvedDeviceId() }
-                                FolioKeySession.openVault(vaultDir.absolutePath, password, ensuredId)
-                            }
-                            hasVaultFile = true
-                            attachUnlockedSession(opened)
-                        } catch (t: Throwable) {
-                            if (t is FfiException.InvalidPassword) {
-                                runCatching { withContext(Dispatchers.IO) { keystoreVault.clearQuickUnlockSecret() } }
-                                runCatching { settingsRepository.setBiometricUnlockEnabled(false) }
-                            }
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    authError = if (t is FfiException.InvalidPassword) {
-                                        "托管凭据与当前主密码不匹配，请使用主密码解锁"
-                                    } else {
-                                        mapErrorMessage(t)
-                                    },
-                                )
-                            }
-                        } finally {
-                            Arrays.fill(passwordBytes, 0.toByte())
-                        }
-                    }
-                },
-                onError = { message ->
-                    _uiState.update { it.copy(authError = "生物识别失败：$message") }
-                },
-                onCancelled = {
-                    // Keep lock screen responsive for master password entry.
-                },
-            )
         }
     }
 
     private suspend fun attachUnlockedSession(newSession: FolioKeySession) {
         val currentSettings = settingsRepository.settingsFlow.first()
         val nowSec = nowUnixSecs()
+        var peersTransientError = false
         val snapshot = withContext(Dispatchers.IO) {
             val entries = newSession.listEntries()
             val folderTree = newSession.getFolderTree()
             val otps = newSession.getAllOtps(nowSec).associateBy { it.uuid }
-            val peers = syncPeerRepository.listPeers()
+            val peers = try {
+                syncPeerRepository.listPeers()
+            } catch (e: KeystoreTransientException) {
+                peersTransientError = true
+                Log.w(TAG, "Peer store transient on unlock: ${e.javaClass.simpleName}")
+                emptyList()
+            }
 
             val metaEntryOrder = newSession.getEntryOrder()
             val resolvedEntryOrder = if (metaEntryOrder.isNotEmpty()) {
@@ -912,6 +1238,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
+        sessionEpoch.incrementAndGet()
         session?.let { old ->
             withContext(Dispatchers.IO) {
                 runCatching { old.lock() }
@@ -919,6 +1246,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         session = newSession
+        wipePendingSyncMetaRebuildPassword()
         updatePeriodBuckets(entryTriple.first, nowSec)
         lastInteractionElapsed = SystemClock.elapsedRealtime()
         _uiState.update { state ->
@@ -936,7 +1264,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 revealedUuids = emptySet(),
                 isBusy = false,
                 authError = null,
+                pendingSyncMetaRebuildPrompt = false,
+                showEditorSheet = false,
+                editingEntryUuid = null,
             )
+        }
+        if (peersTransientError) {
+            showToast("配对设备存储暂时不可用，请稍后重试", ToastKind.INFO)
         }
         if (isForeground) {
             startOtpRolloverTicker()
@@ -946,6 +1280,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun lockVault(silent: Boolean = false) {
+        // Clear sensitive clipboard first while the window still holds foreground focus.
+        secureClipboard.clearNow()
+        val lockEpoch = sessionEpoch.incrementAndGet()
+        backgroundLockJob?.cancel()
+        backgroundLockJob = null
         syncPresenceManager.stopAll()
         lanDiscoveryManager.stopAll()
         cancelAllPeerSyncThrottleJobs()
@@ -966,7 +1305,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         pendingExportPassword = null
         pickerExemptUntilElapsed = 0L
 
-        secureClipboard.clearNow()
+        wipePendingSyncMetaRebuildPassword()
         wipeActiveQrMatrix()
         wipeOnboardingImportBuffer()
         wipeWorkspaceImportBuffer()
@@ -976,17 +1315,29 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         safeLaunch(Dispatchers.IO) {
             runCatching { activeSession?.lock() }
             runCatching { activeSession?.close() }
-            val exists = runCatching { vaultExists(vaultDir.absolutePath) }.getOrDefault(hasVaultFile)
+            val exists = try {
+                vaultExists(vaultDir.absolutePath)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ffiErr: Throwable) {
+                Log.e(TAG, "FFI vaultExists on lock failed: ${ffiErr.javaClass.simpleName}")
+                File(vaultDir, "vault.aegis.json").isFile
+            }
             val hasSecret = runCatching { keystoreVault.hasQuickUnlockSecret() }.getOrDefault(false)
+            if (sessionEpoch.get() != lockEpoch) return@safeLaunch
             hasVaultFile = exists
             _uiState.update { state ->
-                state.copy(
-                    lockState = if (exists) LockState.LOCKED else LockState.ONBOARDING,
-                    quickUnlockReady = exists &&
-                        state.settings.biometricUnlockEnabled &&
-                        hasSecret &&
-                        state.biometricAvailable,
-                )
+                if (sessionEpoch.get() != lockEpoch) {
+                    state
+                } else {
+                    state.copy(
+                        lockState = if (exists) LockState.LOCKED else LockState.ONBOARDING,
+                        quickUnlockReady = exists &&
+                            state.settings.biometricUnlockEnabled &&
+                            hasSecret &&
+                            state.biometricAvailable,
+                    )
+                }
             }
         }
 
@@ -1016,6 +1367,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 isPairing = false,
                 pendingPairing = null,
                 prefillEntryInput = null,
+                showEditorSheet = false,
+                editingEntryUuid = null,
+                pendingSyncMetaRebuildPrompt = false,
+                workspaceImportSummary = null,
             )
         }
         if (!silent) {
@@ -1086,6 +1441,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onCardClicked(entry: FfiVaultEntry) {
         onUserInteraction()
+        if (entry.otpType == FfiOtpType.OTHER) {
+            showToast("该条目为非标准类型，暂不支持生成动态码", ToastKind.INFO)
+            return
+        }
         val state = _uiState.value
         val rawCode = state.otps[entry.uuid]?.code
         when (state.settings.tapBehavior) {
@@ -1213,6 +1572,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveEntry(editingUuid: String?, input: FfiEntryInput, onSuccess: () -> Unit) {
         onUserInteraction()
+        if (editingUuid == null && input.otpType == FfiOtpType.OTHER) {
+            showToast("新建账号不支持非标准 OTP 类型", isError = true)
+            return
+        }
         val activeSession = session ?: return
         safeLaunch {
             _uiState.update { it.copy(isBusy = true) }
@@ -1340,10 +1703,22 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         onUserInteraction()
         clearFocus()
         val activeSession = session ?: return
+        val expectedEpoch = sessionEpoch.get()
         safeLaunch {
             try {
                 val matrix = withContext(Dispatchers.IO) {
+                    if (session !== activeSession || sessionEpoch.get() != expectedEpoch || activeSession.isLocked()) {
+                        return@withContext null
+                    }
                     activeSession.exportEntryQrMatrix(entry.uuid)
+                } ?: return@safeLaunch
+                if (sessionEpoch.get() != expectedEpoch ||
+                    session !== activeSession ||
+                    !isForeground ||
+                    _uiState.value.lockState != LockState.UNLOCKED
+                ) {
+                    matrix.modules.fill(0)
+                    return@safeLaunch
                 }
                 wipeActiveQrMatrix()
                 val title = entry.issuer.ifBlank { entry.name.ifBlank { "FolioKey" } }
@@ -1749,16 +2124,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                _uiState.first { state ->
-                    state.lockState != LockState.UNLOCKED ||
-                        state.settings.folderOrder[parentPath] == orderedSiblingPaths
-                }
                 _uiState.update { state ->
-                    if (state.inMemoryFolderOrder == updatedMap) {
-                        state.copy(inMemoryFolderOrder = null)
-                    } else {
-                        state
-                    }
+                    state.copy(
+                        settings = state.settings.copy(folderOrder = updatedMap),
+                        inMemoryFolderOrder = if (state.inMemoryFolderOrder == updatedMap) null else state.inMemoryFolderOrder,
+                    )
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1955,11 +2325,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startOtpRolloverTicker() {
         otpTickerJob?.cancel()
+        val expectedEpoch = sessionEpoch.get()
         otpTickerJob = safeLaunch {
             while (isActive) {
                 val nowMs = System.currentTimeMillis()
                 val delayToNextSec = (1_000L - (nowMs % 1_000L) + 15L).coerceIn(50L, 1_015L)
                 delay(delayToNextSec)
+                if (sessionEpoch.get() != expectedEpoch) break
                 val activeSession = session ?: break
                 val nowSec = nowUnixSecs()
                 val currentEntries = _uiState.value.entries
@@ -1970,13 +2342,18 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 if (bucketChanged) {
                     runCatching {
                         withContext(Dispatchers.IO) {
+                            if (session !== activeSession || sessionEpoch.get() != expectedEpoch || activeSession.isLocked()) {
+                                return@withContext null
+                            }
                             activeSession.getAllOtps(nowSec).associateBy { it.uuid }
                         }
                     }.onSuccess { updatedOtps ->
-                        lastPeriodBuckets = currentBuckets
-                        _uiState.update { it.copy(otps = updatedOtps) }
+                        if (updatedOtps != null && sessionEpoch.get() == expectedEpoch && session === activeSession) {
+                            lastPeriodBuckets = currentBuckets
+                            _uiState.update { it.copy(otps = updatedOtps) }
+                        }
                     }.onFailure { err ->
-                        if (err is FfiException.VaultLocked) {
+                        if (err is FfiException.VaultLocked && session === activeSession) {
                             lockVault(silent = true)
                         }
                     }
@@ -1992,7 +2369,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private fun computePeriodBuckets(entries: List<FfiVaultEntry>, nowSec: ULong): Map<UInt, ULong> {
         val buckets = mutableMapOf<UInt, ULong>()
         for (entry in entries) {
-            if (entry.otpType != FfiOtpType.HOTP && entry.period > 0u) {
+            if ((entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM) && entry.period > 0u) {
                 val period = entry.period
                 if (period !in buckets) {
                     buckets[period] = nowSec / period.toULong()
@@ -2003,16 +2380,22 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun collectAllFolderPaths(roots: List<FfiFolderNode>): Set<String> {
+        if (roots.isEmpty()) return emptySet()
         val paths = mutableSetOf<String>()
-        fun walk(nodes: List<FfiFolderNode>) {
-            for (node in nodes) {
-                paths.add(node.fullPath)
-                if (node.children.isNotEmpty()) {
-                    walk(node.children)
+        val stack = ArrayDeque<Pair<FfiFolderNode, Int>>()
+        for (i in roots.lastIndex downTo 0) {
+            stack.addLast(roots[i] to 0)
+        }
+        while (stack.isNotEmpty()) {
+            val (node, depth) = stack.removeLast()
+            paths.add(node.fullPath)
+            if (depth < MAX_FOLDER_TRAVERSAL_DEPTH && node.children.isNotEmpty()) {
+                val nextDepth = depth + 1
+                for (i in node.children.lastIndex downTo 0) {
+                    stack.addLast(node.children[i] to nextDepth)
                 }
             }
         }
-        walk(roots)
         return paths
     }
 
@@ -2167,12 +2550,22 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cancelAllPeerSyncThrottleJobs() {
-        peerSyncSlots.values.forEach { slot ->
+        val snapshot = peerSyncSlots.values.toList()
+        peerSyncSlots.clear()
+        snapshot.forEach { slot ->
+            val throttleToCancel: Job?
+            val syncToCancel: Job?
             synchronized(slot.stateLock) {
-                slot.throttledJob?.cancel()
+                slot.revoked = true
+                throttleToCancel = slot.throttledJob
                 slot.throttledJob = null
+                syncToCancel = slot.activeSyncJob
+                slot.activeSyncJob = null
                 slot.pendingTrigger = false
+                slot.inFlight = false
             }
+            throttleToCancel?.cancel()
+            syncToCancel?.cancel()
         }
     }
 
@@ -2243,6 +2636,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
         val slot = peerSyncSlots.computeIfAbsent(peerDeviceId) { PeerSyncSlot() }
         synchronized(slot.stateLock) {
+            if (slot.revoked) return
             if (slot.inFlight) {
                 if (coalesceIfBusy && manualHost == null) {
                     slot.pendingTrigger = true
@@ -2253,15 +2647,18 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             slot.inFlight = true
         }
 
-        safeLaunch {
+        val syncJob = safeLaunch(start = CoroutineStart.LAZY) {
+            val myJob = coroutineContext[Job]
             slot.mutex.withLock {
                 try {
                     var nextManualHost = manualHost
                     var nextManualPort = manualPort
                     var nextSilent = silent
                     while (true) {
+                        val slotActive = synchronized(slot.stateLock) { !slot.revoked } &&
+                            peerSyncSlots[peerDeviceId] === slot
                         val currentSession = session
-                        if (currentSession == null || _uiState.value.lockState != LockState.UNLOCKED) {
+                        if (!slotActive || currentSession == null || _uiState.value.lockState != LockState.UNLOCKED) {
                             synchronized(slot.stateLock) {
                                 slot.pendingTrigger = false
                                 slot.inFlight = false
@@ -2270,13 +2667,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         runSinglePeerSyncLocked(
                             activeSession = currentSession,
+                            slot = slot,
                             peerDeviceId = peerDeviceId,
                             manualHost = nextManualHost,
                             manualPort = nextManualPort,
                             silent = nextSilent,
                         )
                         val shouldContinue = synchronized(slot.stateLock) {
-                            if (slot.pendingTrigger) {
+                            if (!slot.revoked && peerSyncSlots[peerDeviceId] === slot && slot.pendingTrigger) {
                                 slot.pendingTrigger = false
                                 val rerunSilent = slot.pendingSilent
                                 slot.pendingSilent = true
@@ -2293,21 +2691,43 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } finally {
                     synchronized(slot.stateLock) {
-                        slot.pendingTrigger = false
-                        slot.inFlight = false
+                        if (slot.activeSyncJob === myJob) {
+                            slot.activeSyncJob = null
+                            slot.pendingTrigger = false
+                            slot.inFlight = false
+                        }
                     }
                 }
             }
+        }
+        val shouldStart = synchronized(slot.stateLock) {
+            if (slot.revoked || peerSyncSlots[peerDeviceId] !== slot) {
+                slot.pendingTrigger = false
+                slot.inFlight = false
+                false
+            } else {
+                slot.activeSyncJob = syncJob
+                true
+            }
+        }
+        if (shouldStart) {
+            syncJob.start()
+        } else {
+            syncJob.cancel()
         }
     }
 
     private suspend fun runSinglePeerSyncLocked(
         activeSession: FolioKeySession,
+        slot: PeerSyncSlot,
         peerDeviceId: String,
         manualHost: String?,
         manualPort: Int?,
         silent: Boolean,
     ) {
+        if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) {
+            return
+        }
         _uiState.update { it.copy(syncingPeerIds = it.syncingPeerIds + peerDeviceId) }
         try {
             val localId = withContext(Dispatchers.IO) {
@@ -2320,76 +2740,89 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     if (session !== activeSession || activeSession.isLocked()) {
                         return@withContext Result.failure(FfiException.VaultLocked())
                     }
+                    if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) {
+                        return@withContext Result.failure(CancellationException())
+                    }
                     val outcome = syncPeerRepository.withPeerLinkKey(peerDeviceId) { peer, linkKey ->
-                        val nowUnix = nowUnixSecs()
                         val cleanManualHost = manualHost?.trim()?.takeIf { it.isNotEmpty() }
-                        var usedHosts: List<String>
-                        var usedPort: Int
+                        val persistedHosts = peer.lastHosts
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                            .take(MAX_HOSTS_PER_CONNECT)
 
-                        val report = if (cleanManualHost != null && manualPort != null && manualPort in 1..65535) {
-                            usedHosts = listOf(cleanManualHost)
-                            usedPort = manualPort
-                            activeSession.syncWithDesktop(
-                                hosts = usedHosts,
-                                port = usedPort.toUShort(),
-                                localDeviceId = localId,
-                                expectedServerDeviceId = peer.peerDeviceId,
-                                linkKey = linkKey,
-                                nowUnix = nowUnix,
-                            )
-                        } else if (liveMdns != null) {
-                            val primaryHosts = (listOf(liveMdns.host) + peer.lastHosts).distinct().take(5)
-                            usedHosts = primaryHosts
-                            usedPort = liveMdns.port
+                        val attempts = LinkedHashSet<Pair<List<String>, Int>>()
+                        if (cleanManualHost != null && manualPort != null && manualPort in 1..65535) {
+                            attempts.add(listOf(cleanManualHost) to manualPort)
+                        } else {
+                            if (liveMdns != null) {
+                                val mdnsCandidates = liveMdns.candidateEndpoints
+                                    .ifEmpty { listOf(LanEndpointCandidate(liveMdns.host, liveMdns.port)) }
+                                    .distinct()
+                                for (candidate in mdnsCandidates) {
+                                    val host = candidate.host.trim()
+                                    if (host.isNotEmpty() && candidate.port in 1..65535) {
+                                        attempts.add(listOf(host) to candidate.port)
+                                    }
+                                }
+                            }
+                            if (persistedHosts.isNotEmpty() && peer.lastPort in 1..65535) {
+                                attempts.add(persistedHosts to peer.lastPort)
+                            }
+                        }
+
+                        if (attempts.isEmpty()) {
+                            throw FfiException.InvalidInput("未发现可用局域网地址，请手动指定 IP:Port 或重新扫码配对")
+                        }
+
+                        var succeededReport: com.antelopee.foliokey.ffi.FfiSyncReport? = null
+                        var succeededHosts: List<String> = emptyList()
+                        var succeededPort = 0
+                        var lastError: Throwable? = null
+
+                        for ((attemptHosts, attemptPort) in attempts) {
+                            if (session !== activeSession || activeSession.isLocked()) {
+                                throw FfiException.VaultLocked()
+                            }
+                            if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) {
+                                throw CancellationException()
+                            }
                             try {
-                                activeSession.syncWithDesktop(
-                                    hosts = primaryHosts,
-                                    port = usedPort.toUShort(),
+                                val report = activeSession.syncWithDesktop(
+                                    hosts = attemptHosts,
+                                    port = attemptPort.toUShort(),
                                     localDeviceId = localId,
                                     expectedServerDeviceId = peer.peerDeviceId,
                                     linkKey = linkKey,
-                                    nowUnix = nowUnix,
+                                    nowUnix = nowUnixSecs(),
                                 )
-                            } catch (netErr: FfiException.NetworkException) {
-                                if (peer.lastPort in 1..65535 &&
-                                    peer.lastPort != liveMdns.port &&
-                                    peer.lastHosts.isNotEmpty()
-                                ) {
-                                    usedHosts = peer.lastHosts.distinct().take(5)
-                                    usedPort = peer.lastPort
-                                    activeSession.syncWithDesktop(
-                                        hosts = usedHosts,
-                                        port = usedPort.toUShort(),
-                                        localDeviceId = localId,
-                                        expectedServerDeviceId = peer.peerDeviceId,
-                                        linkKey = linkKey,
-                                        nowUnix = nowUnixSecs(),
-                                    )
-                                } else {
-                                    throw netErr
-                                }
+                                succeededReport = report
+                                succeededHosts = (attemptHosts + persistedHosts)
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                    .distinct()
+                                    .take(MAX_HOSTS_PER_CONNECT)
+                                succeededPort = attemptPort
+                                break
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (locked: FfiException.VaultLocked) {
+                                throw locked
+                            } catch (err: Throwable) {
+                                lastError = err
                             }
-                        } else {
-                            val fallbackHosts = peer.lastHosts.distinct().take(5)
-                            if (fallbackHosts.isEmpty() || peer.lastPort !in 1..65535) {
-                                throw FfiException.InvalidInput("未发现可用局域网地址，请手动指定 IP:Port 或重新扫码配对")
-                            }
-                            usedHosts = fallbackHosts
-                            usedPort = peer.lastPort
-                            activeSession.syncWithDesktop(
-                                hosts = usedHosts,
-                                port = usedPort.toUShort(),
-                                localDeviceId = localId,
-                                expectedServerDeviceId = peer.peerDeviceId,
-                                linkKey = linkKey,
-                                nowUnix = nowUnix,
-                            )
                         }
 
+                        val report = succeededReport
+                            ?: throw (lastError ?: FfiException.NetworkException("同步连接失败"))
+
+                        if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) {
+                            throw CancellationException()
+                        }
                         val refreshedPeers = syncPeerRepository.updatePeerLastSynced(
                             peerDeviceId = peer.peerDeviceId,
-                            hosts = usedHosts,
-                            port = usedPort,
+                            hosts = succeededHosts,
+                            port = succeededPort,
                             syncedAtUnix = report.syncedAtUnix.toLong(),
                         )
                         Triple(report, refreshedPeers, peer.peerDeviceName)
@@ -2404,11 +2837,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
             syncResult.onSuccess { (report, refreshedPeers, peerName) ->
                 if (!isSessionActiveOnIo(activeSession)) return
+                if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) return
                 try {
                     if (report.localChanged) {
                         reloadWorkspace(activeSession)
                     }
                     if (!isSessionActiveOnIo(activeSession)) return
+                    if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) return
                     mirrorOrdersFromSessionToDataStore(activeSession)
                 } catch (ce: CancellationException) {
                     throw ce
@@ -2426,6 +2861,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
                 if (!isSessionActiveOnIo(activeSession)) return
+                if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) return
                 val added = report.entriesAdded.toInt()
                 val updated = report.entriesUpdated.toInt()
                 val deleted = report.entriesDeleted.toInt()
@@ -2453,6 +2889,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return
                 }
+                if (synchronized(slot.stateLock) { slot.revoked } || peerSyncSlots[peerDeviceId] !== slot) return
                 val msg = mapErrorMessage(err)
                 if (!silent) {
                     showToast(msg, ToastKind.ERROR)
@@ -2521,8 +2958,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         onRejected: (String) -> Unit,
     ) {
         onUserInteraction()
+        val expectedEpoch = sessionEpoch.get()
         safeLaunch {
-            when (val routed = QrUriRouter.route(rawText, nowUnixSecs())) {
+            val routed = QrUriRouter.route(rawText, nowUnixSecs())
+            if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != LockState.UNLOCKED) {
+                return@safeLaunch
+            }
+            when (routed) {
                 is QrRouteResult.OtpEntry -> {
                     _uiState.update { it.copy(prefillEntryInput = routed.input) }
                     onOpenOtpEditor(routed.input)
@@ -2548,11 +2990,15 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         pickerExemptUntilElapsed = 0L
         onUserInteraction()
         if (uri == null) return
+        val expectedEpoch = sessionEpoch.get()
         safeLaunch {
             val decoded = withContext(Dispatchers.IO) {
                 runCatching {
                     QrImageDecoder.decodeFromUri(appContext.contentResolver, uri)
                 }
+            }
+            if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != LockState.UNLOCKED) {
+                return@safeLaunch
             }
             val raw = decoded.getOrNull()
             if (raw.isNullOrBlank()) {
@@ -2584,6 +3030,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         onUserInteraction()
         val pending = _uiState.value.pendingPairing ?: return
         if (_uiState.value.isPairing) return
+        val expectedEpoch = sessionEpoch.get()
         safeLaunch {
             _uiState.update { it.copy(isPairing = true) }
             val (resolvedDeviceId, resolvedDeviceName) = try {
@@ -2605,6 +3052,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 _uiState.update { it.copy(isPairing = false) }
                 handleSessionError(t)
+                return@safeLaunch
+            }
+            if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != LockState.UNLOCKED) {
+                _uiState.update { it.copy(isPairing = false, pendingPairing = null) }
                 return@safeLaunch
             }
             val pairResult = withContext(Dispatchers.IO) {
@@ -2633,6 +3084,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            if (sessionEpoch.get() != expectedEpoch || _uiState.value.lockState != LockState.UNLOCKED) {
+                _uiState.update { it.copy(isPairing = false, pendingPairing = null) }
+                return@safeLaunch
+            }
             pairResult.onSuccess { (peerId, peers) ->
                 _uiState.update {
                     it.copy(
@@ -2670,19 +3125,37 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun removeTrustedPeer(peerDeviceId: String) {
         onUserInteraction()
         peerSyncSlots.remove(peerDeviceId)?.let { slot ->
+            val throttleToCancel: Job?
+            val syncToCancel: Job?
             synchronized(slot.stateLock) {
-                slot.throttledJob?.cancel()
+                slot.revoked = true
+                throttleToCancel = slot.throttledJob
                 slot.throttledJob = null
+                syncToCancel = slot.activeSyncJob
+                slot.activeSyncJob = null
                 slot.pendingTrigger = false
+                slot.inFlight = false
             }
+            throttleToCancel?.cancel()
+            syncToCancel?.cancel()
         }
+        _uiState.update { state ->
+            state.copy(
+                syncingPeerIds = state.syncingPeerIds - peerDeviceId,
+                trustedPeers = state.trustedPeers.filterNot { it.peerDeviceId == peerDeviceId },
+            )
+        }
+        updatePresenceState()
         safeLaunch {
             try {
                 val updated = withContext(Dispatchers.IO) {
                     syncPeerRepository.removePeer(peerDeviceId)
                 }
                 _uiState.update { state ->
-                    state.copy(trustedPeers = updated)
+                    state.copy(
+                        syncingPeerIds = state.syncingPeerIds - peerDeviceId,
+                        trustedPeers = updated,
+                    )
                 }
                 updatePresenceState()
                 showToast("已解除电脑端配对", ToastKind.INFO)
@@ -2690,6 +3163,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "Remove peer error: ${t.javaClass.simpleName}")
+                val restored = runCatching {
+                    withContext(Dispatchers.IO) { syncPeerRepository.listPeers() }
+                }.getOrNull()
+                if (restored != null) {
+                    _uiState.update { state -> state.copy(trustedPeers = restored) }
+                    updatePresenceState()
+                }
                 showToast(mapErrorMessage(t), ToastKind.ERROR)
             }
         }
@@ -2708,6 +3188,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         is FfiException.InvalidInput -> {
             val lower = t.detail.lowercase()
             when {
+                "sync_meta" in lower || "sync metadata" in lower || "sync meta" in lower || "fksm" in lower ->
+                    "同步元数据已损坏或格式异常，无法打开保险库"
                 t.detail.containsCjk() -> t.detail
                 "secret" in lower || "base32" in lower -> "密钥格式无效，请检查后重试"
                 "group" in lower || "folder" in lower -> "目录名称无效或不存在"
@@ -2717,7 +3199,16 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
         is FfiException.InvalidUri -> "无法识别该导入链接，请检查格式是否正确"
         is FfiException.IoException -> "本地保险库读写失败，请检查存储空间后重试"
-        is FfiException.CryptoException -> "数据加解密失败，请检查密码或重试"
+        is FfiException.CryptoException -> {
+            val lower = t.detail.lowercase()
+            if ("sync_meta" in lower || "sync metadata" in lower || "sync meta" in lower || "fksm" in lower) {
+                "同步元数据校验失败（可能已损坏或被篡改），请检查备份文件"
+            } else {
+                "数据加解密失败，请检查密码或重试"
+            }
+        }
+        is FfiException.SyncMetaCorrupted -> "同步元数据已损坏或校验失败，可选择重建同步元数据以恢复解锁"
+        is KeystoreTransientException -> "系统安全模块暂时不可用，请稍后重试"
         is FfiException.NetworkException -> "无法连接到电脑端，请确认处于同一 Wi-Fi 且桌面端已开启同步"
         is FfiException.ProtocolException -> {
             val upper = t.detail.uppercase()
@@ -2730,7 +3221,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         is FfiException.InternalException -> "发生意外错误，请稍后重试"
-        else -> t.message?.takeIf { it.isNotBlank() && it.containsCjk() } ?: "操作未完成，请稍后重试"
+        is UnsatisfiedLinkError,
+        is ExceptionInInitializerError,
+        is NoClassDefFoundError -> FFI_INIT_ERROR_MESSAGE
+        else -> when {
+            t is RuntimeException && t.message?.contains("UniFFI", ignoreCase = true) == true -> FFI_INIT_ERROR_MESSAGE
+            else -> t.message?.takeIf { it.isNotBlank() && it.containsCjk() } ?: "操作未完成，请稍后重试"
+        }
     }
 
     private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? {
@@ -2754,7 +3251,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         maxBytes: Int,
     ): ByteArray {
         val stream = resolver.openInputStream(uri)
-            ?: throw IOException("无法打开所选文件，请确认文件权限")
+            ?: throw SafeImportReadException("无法打开所选文件，请确认文件权限")
         stream.use { input ->
             val buffer = ByteArray(READ_CHUNK_BYTES)
             val out = ByteArrayOutputStream()
@@ -2765,13 +3262,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     if (read < 0) break
                     total += read
                     if (total > maxBytes) {
-                        throw IOException("文件超过 16 MiB 安全上限，已中止读取")
+                        throw SafeImportReadException("文件超过 16 MiB 安全上限，已中止读取")
                     }
                     out.write(buffer, 0, read)
                 }
                 val result = out.toByteArray()
                 if (result.isEmpty()) {
-                    throw IOException("所选文件为空")
+                    throw SafeImportReadException("所选文件为空")
                 }
                 return result
             } finally {
@@ -2784,6 +3281,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        backgroundLockJob?.cancel()
+        backgroundLockJob = null
         syncPresenceManager.stopAll()
         lanDiscoveryManager.stopAll()
         cancelAllPeerSyncThrottleJobs()
@@ -2797,6 +3296,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         revealJobs.values.forEach { it.cancel() }
         revealJobs.clear()
         secureClipboard.clearNow()
+        wipePendingSyncMetaRebuildPassword()
         wipeActiveQrMatrix()
         onboardingAegisBytes?.let { Arrays.fill(it, 0.toByte()) }
         onboardingAegisBytes = null
@@ -2814,10 +3314,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         private const val READ_CHUNK_BYTES = 8 * 1024
         private const val PICKER_EXEMPTION_MS = 120_000L
         private const val VAULT_CHANGED_COOLDOWN_MS = 5_000L
+        private const val MAX_HOSTS_PER_CONNECT = 5
+        private const val MAX_FOLDER_TRAVERSAL_DEPTH = 16
         private const val TOAST_DEFAULT_DURATION_MS = 2_200L
         private const val TOAST_ERROR_DURATION_MS = 4_200L
         private const val TOAST_DEDUPE_MS = 600L
         private const val AUTO_UPDATE_CHECK_DELAY_MS = 3_000L
         private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        private const val FFI_INIT_ERROR_MESSAGE = "核心加密组件初始化失败，请重新安装或更新应用"
     }
 }

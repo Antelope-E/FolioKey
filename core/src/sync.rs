@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io;
+use std::{fmt, io};
 
 use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
 use rand::rngs::OsRng;
@@ -7,11 +7,12 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{CoreError, Result};
 use crate::folder::parse_group_path;
 use crate::model::{MasterKey, OtpInfo, OtpSecret, VaultDb, VaultEntry, VaultGroup};
+use crate::sync_protocol::{hkdf_sha256_expand, hkdf_sha256_extract};
 
 /// Current schema version of [`SyncMeta`].
 pub const SYNC_META_SCHEMA_VERSION: u32 = 1;
@@ -31,11 +32,37 @@ pub const MAX_ORDER_ITEMS: usize = 10_000;
 /// Maximum number of `parentPath` folder order buckets retained in [`SyncMeta`].
 pub const MAX_FOLDER_ORDER_BUCKETS: usize = 4_096;
 
+/// Maximum permitted serialized/encrypted size in bytes of `sync_meta.enc`.
+pub const MAX_SYNC_META_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of tombstone records permitted in [`SyncMeta`].
+pub const MAX_SYNC_TOMBSTONES: usize = 50_000;
+
+/// Maximum number of actor keys permitted in a single vector clock.
+pub const MAX_VCLOCK_ACTORS: usize = 64;
+
+/// Maximum permitted counter value inside a vector clock or revision field.
+pub const MAX_VCLOCK_COUNTER: u64 = u64::MAX / 2;
+
+/// Maximum tolerated future drift (seconds) when validating remote sync timestamps.
+pub const MAX_FUTURE_TIMESTAMP_DRIFT_SECS: u64 = 86_400;
+
+/// Maximum future offset (seconds) retained after clamping accepted remote timestamps.
+pub const MAX_FUTURE_TIMESTAMP_CLAMP_SECS: u64 = 300;
+
+/// Legacy `sync_meta.enc` cipher format version (`FKSM\x01`).
+pub const SYNC_META_CIPHER_VERSION_V1: u8 = 1;
+
+/// Current `sync_meta.enc` cipher format version (`FKSM\x02` with random 32B HKDF salt).
+pub const SYNC_META_CIPHER_VERSION_V2: u8 = 2;
+
 const SYNC_META_MAGIC: &[u8; 4] = b"FKSM";
-const SYNC_META_CIPHER_VERSION: u8 = 1;
-const SYNC_META_HEADER_LEN: usize = 5;
+const SYNC_META_HEADER_LEN_V1: usize = 5;
+const SYNC_META_SALT_LEN_V2: usize = 32;
+const SYNC_META_HEADER_LEN_V2: usize = 5 + SYNC_META_SALT_LEN_V2;
 const SYNC_META_NONCE_LEN: usize = 12;
 const SYNC_META_TAG_LEN: usize = 16;
+const SYNC_META_V2_HKDF_INFO: &[u8] = b"foliokey:sync_meta:v2";
 const CONFLICT_UUID_DOMAIN: &[u8] = b"foliokey:sync:conflict-copy:v1\0";
 
 /// Entity kind tracked by [`SyncMeta`] tombstones.
@@ -45,8 +72,16 @@ pub enum SyncEntityKind {
     Group,
 }
 
+fn zeroize_vclock(vc: &mut BTreeMap<String, u64>) {
+    let drained = std::mem::take(vc);
+    for (mut actor, mut counter) in drained {
+        actor.zeroize();
+        counter.zeroize();
+    }
+}
+
 /// Per-UUID synchronization state tracked outside standard Aegis DB v3 JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSyncState {
     pub rev: u64,
     pub updated_at: u64,
@@ -55,6 +90,36 @@ pub struct ItemSyncState {
     #[serde(default)]
     pub vclock: BTreeMap<String, u64>,
 }
+
+impl fmt::Debug for ItemSyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItemSyncState")
+            .field("rev", &self.rev)
+            .field("updated_at", &self.updated_at)
+            .field("updated_by", &self.updated_by)
+            .field("content_hash", &"[REDACTED]")
+            .field("vclock_len", &self.vclock.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ItemSyncState {
+    fn zeroize(&mut self) {
+        self.rev.zeroize();
+        self.updated_at.zeroize();
+        self.updated_by.zeroize();
+        self.content_hash.zeroize();
+        zeroize_vclock(&mut self.vclock);
+    }
+}
+
+impl Drop for ItemSyncState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ItemSyncState {}
 
 /// Deletion tombstone preventing deleted entries or groups from resurrecting on sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +132,25 @@ pub struct TombstoneRecord {
     pub vclock: BTreeMap<String, u64>,
 }
 
+impl Zeroize for TombstoneRecord {
+    fn zeroize(&mut self) {
+        self.rev.zeroize();
+        self.deleted_at.zeroize();
+        self.deleted_by.zeroize();
+        zeroize_vclock(&mut self.vclock);
+    }
+}
+
+impl Drop for TombstoneRecord {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for TombstoneRecord {}
+
 /// LWW-synchronized ordered list of UUIDs or normalized folder paths.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderedListSyncState {
     #[serde(default)]
     pub items: Vec<String>,
@@ -78,8 +160,37 @@ pub struct OrderedListSyncState {
     pub updated_by: String,
 }
 
+impl fmt::Debug for OrderedListSyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrderedListSyncState")
+            .field("item_count", &self.items.len())
+            .field("updated_at", &self.updated_at)
+            .field("updated_by", &self.updated_by)
+            .finish()
+    }
+}
+
+impl Zeroize for OrderedListSyncState {
+    fn zeroize(&mut self) {
+        for item in &mut self.items {
+            item.zeroize();
+        }
+        self.items.clear();
+        self.updated_at.zeroize();
+        self.updated_by.zeroize();
+    }
+}
+
+impl Drop for OrderedListSyncState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OrderedListSyncState {}
+
 /// Sidecar synchronization metadata stored separately from Aegis DB v3 (`sync_meta.enc`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncMeta {
     pub schema_version: u32,
     pub device_id: String,
@@ -94,6 +205,57 @@ pub struct SyncMeta {
     #[serde(default)]
     pub folder_orders: BTreeMap<String, OrderedListSyncState>,
 }
+
+impl fmt::Debug for SyncMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncMeta")
+            .field("schema_version", &self.schema_version)
+            .field("device_id", &self.device_id)
+            .field("entries_count", &self.entries.len())
+            .field("groups_count", &self.groups.len())
+            .field("tombstones_count", &self.tombstones.len())
+            .field("has_entry_order", &self.entry_order.is_some())
+            .field("folder_orders_count", &self.folder_orders.len())
+            .finish()
+    }
+}
+
+impl Zeroize for SyncMeta {
+    fn zeroize(&mut self) {
+        self.device_id.zeroize();
+        let entries = std::mem::take(&mut self.entries);
+        for (mut k, mut v) in entries {
+            k.zeroize();
+            v.zeroize();
+        }
+        let groups = std::mem::take(&mut self.groups);
+        for (mut k, mut v) in groups {
+            k.zeroize();
+            v.zeroize();
+        }
+        let tombstones = std::mem::take(&mut self.tombstones);
+        for (mut k, mut v) in tombstones {
+            k.zeroize();
+            v.zeroize();
+        }
+        if let Some(mut order) = self.entry_order.take() {
+            order.zeroize();
+        }
+        let folder_orders = std::mem::take(&mut self.folder_orders);
+        for (mut k, mut v) in folder_orders {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+impl Drop for SyncMeta {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SyncMeta {}
 
 impl SyncMeta {
     /// Creates an empty [`SyncMeta`] for `device_id`.
@@ -375,7 +537,7 @@ fn derive_conflict_copy_uuid(
     for (k, &v) in winner_vclock {
         if v > 0 {
             hasher.update(k.as_bytes());
-            hasher.update([b'=']);
+            hasher.update(*b"=");
             hasher.update(v.to_le_bytes());
             hasher.update([0]);
         }
@@ -384,7 +546,7 @@ fn derive_conflict_copy_uuid(
     for (k, &v) in loser_vclock {
         if v > 0 {
             hasher.update(k.as_bytes());
-            hasher.update([b'=']);
+            hasher.update(*b"=");
             hasher.update(v.to_le_bytes());
             hasher.update([0]);
         }
@@ -431,33 +593,75 @@ pub fn bootstrap_sync_meta(db: &VaultDb, device_id: &str, now_unix: u64) -> Sync
     meta
 }
 
-/// Encrypts [`SyncMeta`] using AES-256-GCM under the vault [`MasterKey`] (`sync_meta.enc`).
+/// Returns the `FKSM` cipher version byte if `ciphertext` begins with the `FKSM` magic header.
+pub fn sync_meta_cipher_version(ciphertext: &[u8]) -> Option<u8> {
+    if ciphertext.len() >= 5 && &ciphertext[..4] == SYNC_META_MAGIC {
+        Some(ciphertext[4])
+    } else {
+        None
+    }
+}
+
+fn derive_sync_meta_v2_key(
+    master_key: &MasterKey,
+    hkdf_salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>> {
+    let prk = hkdf_sha256_extract(hkdf_salt, master_key.as_bytes());
+    let okm = hkdf_sha256_expand(&prk, SYNC_META_V2_HKDF_INFO, 32)?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    if okm.len() != 32 {
+        return Err(CoreError::EncryptionFailed(
+            "unexpected derived sync meta key length".to_owned(),
+        ));
+    }
+    key.copy_from_slice(&okm);
+    Ok(key)
+}
+
+/// Encrypts [`SyncMeta`] using `FKSM\x02`:
+/// `[4B "FKSM"][1B 0x02][32B random hkdf_salt][12B random nonce][ciphertext][16B tag]`.
+///
+/// Each write derives a fresh 256-bit AEAD key via `HKDF-SHA256(salt=hkdf_salt, ikm=master_key,
+/// info="foliokey:sync_meta:v2")` and authenticates the 37-byte header as AAD.
 pub fn encrypt_sync_meta(meta: &SyncMeta, master_key: &MasterKey) -> Result<Vec<u8>> {
     let mut counter = CountingWriter(0);
     serde_json::to_writer(&mut counter, meta)?;
+    if counter.0 > MAX_SYNC_META_BYTES {
+        return Err(CoreError::SyncFrameTooLarge {
+            size: counter.0,
+            max: MAX_SYNC_META_BYTES,
+        });
+    }
     let mut plaintext = Zeroizing::new(Vec::with_capacity(counter.0));
     serde_json::to_writer(&mut *plaintext, meta)?;
 
+    let mut hkdf_salt = Zeroizing::new([0u8; SYNC_META_SALT_LEN_V2]);
     let mut nonce_bytes = [0u8; SYNC_META_NONCE_LEN];
+    OsRng.fill_bytes(&mut *hkdf_salt);
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let aad = [
-        SYNC_META_MAGIC[0],
-        SYNC_META_MAGIC[1],
-        SYNC_META_MAGIC[2],
-        SYNC_META_MAGIC[3],
-        SYNC_META_CIPHER_VERSION,
-    ];
-    let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())
+    let derived_key = derive_sync_meta_v2_key(master_key, &*hkdf_salt)?;
+
+    let mut aad = [0u8; SYNC_META_HEADER_LEN_V2];
+    aad[..4].copy_from_slice(SYNC_META_MAGIC);
+    aad[4] = SYNC_META_CIPHER_VERSION_V2;
+    aad[5..SYNC_META_HEADER_LEN_V2].copy_from_slice(&*hkdf_salt);
+
+    let cipher = Aes256Gcm::new_from_slice(&*derived_key)
         .map_err(|e| CoreError::EncryptionFailed(format!("invalid AES-256 key: {e}")))?;
     let nonce = Nonce::from(nonce_bytes);
     let tag = cipher
         .encrypt_in_place_detached(&nonce, &aad, &mut plaintext)
         .map_err(|e| CoreError::EncryptionFailed(format!("sync meta encryption failed: {e}")))?;
 
-    let mut out = Vec::with_capacity(
-        SYNC_META_HEADER_LEN + SYNC_META_NONCE_LEN + plaintext.len() + SYNC_META_TAG_LEN,
-    );
+    let total_len = SYNC_META_HEADER_LEN_V2 + SYNC_META_NONCE_LEN + plaintext.len() + SYNC_META_TAG_LEN;
+    if total_len > MAX_SYNC_META_BYTES {
+        return Err(CoreError::SyncFrameTooLarge {
+            size: total_len,
+            max: MAX_SYNC_META_BYTES,
+        });
+    }
+    let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&aad);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&plaintext);
@@ -465,10 +669,17 @@ pub fn encrypt_sync_meta(meta: &SyncMeta, master_key: &MasterKey) -> Result<Vec<
     Ok(out)
 }
 
-/// Decrypts an encrypted `sync_meta.enc` payload using the vault [`MasterKey`].
+/// Decrypts an encrypted `sync_meta.enc` payload (supporting both legacy `FKSM\x01` and
+/// current `FKSM\x02`) using the vault [`MasterKey`].
 pub fn decrypt_sync_meta(ciphertext: &[u8], master_key: &MasterKey) -> Result<SyncMeta> {
-    let min_len = SYNC_META_HEADER_LEN + SYNC_META_NONCE_LEN + SYNC_META_TAG_LEN;
-    if ciphertext.len() < min_len {
+    if ciphertext.len() > MAX_SYNC_META_BYTES {
+        return Err(CoreError::SyncFrameTooLarge {
+            size: ciphertext.len(),
+            max: MAX_SYNC_META_BYTES,
+        });
+    }
+    let min_v1_len = SYNC_META_HEADER_LEN_V1 + SYNC_META_NONCE_LEN + SYNC_META_TAG_LEN;
+    if ciphertext.len() < min_v1_len {
         return Err(CoreError::CorruptedCiphertext(
             "encrypted sync metadata is truncated".to_owned(),
         ));
@@ -478,15 +689,35 @@ pub fn decrypt_sync_meta(ciphertext: &[u8], master_key: &MasterKey) -> Result<Sy
             "invalid sync metadata magic header".to_owned(),
         ));
     }
-    if ciphertext[4] != SYNC_META_CIPHER_VERSION {
-        return Err(CoreError::CorruptedCiphertext(format!(
-            "unsupported sync metadata cipher version: {}",
-            ciphertext[4]
-        )));
-    }
 
-    let aad = &ciphertext[..SYNC_META_HEADER_LEN];
-    let nonce_start = SYNC_META_HEADER_LEN;
+    let (aad, nonce_start, key_bytes): (&[u8], usize, Zeroizing<[u8; 32]>) = match ciphertext[4] {
+        SYNC_META_CIPHER_VERSION_V1 => (
+            &ciphertext[..SYNC_META_HEADER_LEN_V1],
+            SYNC_META_HEADER_LEN_V1,
+            Zeroizing::new(*master_key.as_bytes()),
+        ),
+        SYNC_META_CIPHER_VERSION_V2 => {
+            let min_v2_len = SYNC_META_HEADER_LEN_V2 + SYNC_META_NONCE_LEN + SYNC_META_TAG_LEN;
+            if ciphertext.len() < min_v2_len {
+                return Err(CoreError::CorruptedCiphertext(
+                    "encrypted sync metadata v2 is truncated".to_owned(),
+                ));
+            }
+            let salt = &ciphertext[5..SYNC_META_HEADER_LEN_V2];
+            let derived = derive_sync_meta_v2_key(master_key, salt)?;
+            (
+                &ciphertext[..SYNC_META_HEADER_LEN_V2],
+                SYNC_META_HEADER_LEN_V2,
+                derived,
+            )
+        }
+        other => {
+            return Err(CoreError::CorruptedCiphertext(format!(
+                "unsupported sync metadata cipher version: {other}"
+            )));
+        }
+    };
+
     let payload_start = nonce_start + SYNC_META_NONCE_LEN;
     let tag_start = ciphertext.len() - SYNC_META_TAG_LEN;
 
@@ -496,7 +727,7 @@ pub fn decrypt_sync_meta(ciphertext: &[u8], master_key: &MasterKey) -> Result<Sy
     tag_bytes.copy_from_slice(&ciphertext[tag_start..]);
 
     let mut buffer = Zeroizing::new(ciphertext[payload_start..tag_start].to_vec());
-    let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())
+    let cipher = Aes256Gcm::new_from_slice(&*key_bytes)
         .map_err(|e| CoreError::CorruptedCiphertext(format!("invalid AES-256 key: {e}")))?;
     cipher
         .decrypt_in_place_detached(
@@ -510,7 +741,14 @@ pub fn decrypt_sync_meta(ciphertext: &[u8], master_key: &MasterKey) -> Result<Sy
         })?;
 
     let json_str = std::str::from_utf8(&buffer)?;
-    let meta: SyncMeta = serde_json::from_str(json_str)?;
+    let meta: SyncMeta = serde_json::from_str(json_str).map_err(|err| {
+        CoreError::CorruptedCiphertext(format!(
+            "invalid sync metadata json ({:?} at line {}, column {})",
+            err.classify(),
+            err.line(),
+            err.column()
+        ))
+    })?;
     if meta.schema_version != SYNC_META_SCHEMA_VERSION {
         return Err(CoreError::CorruptedCiphertext(format!(
             "unsupported sync metadata schema version: {}",
@@ -566,6 +804,58 @@ fn remove_matching_tombstone(
     }
 }
 
+pub(crate) fn monotonic_local_ts(now_unix: u64, prev_ts: Option<u64>) -> u64 {
+    match prev_ts {
+        Some(prev) if prev <= now_unix.saturating_add(MAX_FUTURE_TIMESTAMP_DRIFT_SECS) => {
+            now_unix.max(prev)
+        }
+        _ => now_unix,
+    }
+}
+
+fn clamp_remote_ts(ts: u64, now_unix: u64) -> u64 {
+    ts.min(now_unix.saturating_add(MAX_FUTURE_TIMESTAMP_CLAMP_SECS))
+}
+
+fn sanitize_remote_item_state(
+    raw: Option<&ItemSyncState>,
+    actual_hash: String,
+    fallback_device: &str,
+    now_unix: u64,
+) -> ItemSyncState {
+    match raw {
+        Some(state) => ItemSyncState {
+            rev: state.rev,
+            updated_at: clamp_remote_ts(state.updated_at, now_unix),
+            updated_by: state.updated_by.clone(),
+            // Never trust remote self-reported content_hash; always use the locally recomputed digest.
+            content_hash: actual_hash,
+            vclock: effective_item_vclock(state),
+        },
+        None => {
+            let mut vclock = BTreeMap::new();
+            bump_vclock(&mut vclock, fallback_device);
+            ItemSyncState {
+                rev: 1,
+                updated_at: now_unix,
+                updated_by: fallback_device.to_owned(),
+                content_hash: actual_hash,
+                vclock,
+            }
+        }
+    }
+}
+
+fn sanitize_remote_tombstone(tomb: &TombstoneRecord, now_unix: u64) -> TombstoneRecord {
+    TombstoneRecord {
+        entity_kind: tomb.entity_kind,
+        rev: tomb.rev,
+        deleted_at: clamp_remote_ts(tomb.deleted_at, now_unix),
+        deleted_by: tomb.deleted_by.clone(),
+        vclock: effective_tombstone_vclock(tomb),
+    }
+}
+
 /// Updates `meta.entries` when an entry is inserted or modified locally.
 ///
 /// Returns `true` if `meta` actually changed.
@@ -580,7 +870,7 @@ pub fn record_entry_upsert(meta: &mut SyncMeta, entry: &VaultEntry, now_unix: u6
         let mut vc = effective_item_vclock(existing);
         bump_vclock(&mut vc, &device_id);
         existing.rev = existing.rev.saturating_add(1);
-        existing.updated_at = now_unix;
+        existing.updated_at = monotonic_local_ts(now_unix, Some(existing.updated_at));
         existing.updated_by = device_id;
         existing.content_hash = new_hash;
         existing.vclock = vc;
@@ -588,10 +878,10 @@ pub fn record_entry_upsert(meta: &mut SyncMeta, entry: &VaultEntry, now_unix: u6
         return true;
     }
 
-    let (base_rev, mut vc) =
+    let (base_rev, prev_ts, mut vc) =
         match remove_matching_tombstone(&mut meta.tombstones, &entry.uuid, SyncEntityKind::Entry) {
-            Some(t) => (t.rev, effective_tombstone_vclock(&t)),
-            None => (0, BTreeMap::new()),
+            Some(t) => (t.rev, Some(t.deleted_at), effective_tombstone_vclock(&t)),
+            None => (0, None, BTreeMap::new()),
         };
     bump_vclock(&mut vc, &device_id);
 
@@ -599,7 +889,7 @@ pub fn record_entry_upsert(meta: &mut SyncMeta, entry: &VaultEntry, now_unix: u6
         entry.uuid.clone(),
         ItemSyncState {
             rev: base_rev.saturating_add(1),
-            updated_at: now_unix,
+            updated_at: monotonic_local_ts(now_unix, prev_ts),
             updated_by: device_id,
             content_hash: new_hash,
             vclock: vc,
@@ -610,16 +900,20 @@ pub fn record_entry_upsert(meta: &mut SyncMeta, entry: &VaultEntry, now_unix: u6
 
 /// Records an entry deletion tombstone in `meta`.
 pub fn record_entry_delete(meta: &mut SyncMeta, entry_uuid: &str, now_unix: u64) {
-    let (prev_rev, mut vc) = if let Some(existing) = meta.entries.remove(entry_uuid) {
-        (existing.rev, effective_item_vclock(&existing))
+    let (prev_rev, prev_ts, mut vc) = if let Some(existing) = meta.entries.remove(entry_uuid) {
+        (
+            existing.rev,
+            Some(existing.updated_at),
+            effective_item_vclock(&existing),
+        )
     } else if let Some(t) = meta
         .tombstones
         .get(entry_uuid)
         .filter(|t| t.entity_kind == SyncEntityKind::Entry)
     {
-        (t.rev, effective_tombstone_vclock(t))
+        (t.rev, Some(t.deleted_at), effective_tombstone_vclock(t))
     } else {
-        (0, BTreeMap::new())
+        (0, None, BTreeMap::new())
     };
 
     bump_vclock(&mut vc, &meta.device_id);
@@ -628,7 +922,7 @@ pub fn record_entry_delete(meta: &mut SyncMeta, entry_uuid: &str, now_unix: u64)
         TombstoneRecord {
             entity_kind: SyncEntityKind::Entry,
             rev: prev_rev.saturating_add(1),
-            deleted_at: now_unix,
+            deleted_at: monotonic_local_ts(now_unix, prev_ts),
             deleted_by: meta.device_id.clone(),
             vclock: vc,
         },
@@ -649,7 +943,7 @@ pub fn record_group_upsert(meta: &mut SyncMeta, group: &VaultGroup, now_unix: u6
         let mut vc = effective_item_vclock(existing);
         bump_vclock(&mut vc, &device_id);
         existing.rev = existing.rev.saturating_add(1);
-        existing.updated_at = now_unix;
+        existing.updated_at = monotonic_local_ts(now_unix, Some(existing.updated_at));
         existing.updated_by = device_id;
         existing.content_hash = new_hash;
         existing.vclock = vc;
@@ -657,10 +951,10 @@ pub fn record_group_upsert(meta: &mut SyncMeta, group: &VaultGroup, now_unix: u6
         return true;
     }
 
-    let (base_rev, mut vc) =
+    let (base_rev, prev_ts, mut vc) =
         match remove_matching_tombstone(&mut meta.tombstones, &group.uuid, SyncEntityKind::Group) {
-            Some(t) => (t.rev, effective_tombstone_vclock(&t)),
-            None => (0, BTreeMap::new()),
+            Some(t) => (t.rev, Some(t.deleted_at), effective_tombstone_vclock(&t)),
+            None => (0, None, BTreeMap::new()),
         };
     bump_vclock(&mut vc, &device_id);
 
@@ -668,7 +962,7 @@ pub fn record_group_upsert(meta: &mut SyncMeta, group: &VaultGroup, now_unix: u6
         group.uuid.clone(),
         ItemSyncState {
             rev: base_rev.saturating_add(1),
-            updated_at: now_unix,
+            updated_at: monotonic_local_ts(now_unix, prev_ts),
             updated_by: device_id,
             content_hash: new_hash,
             vclock: vc,
@@ -679,16 +973,20 @@ pub fn record_group_upsert(meta: &mut SyncMeta, group: &VaultGroup, now_unix: u6
 
 /// Records a group deletion tombstone in `meta`.
 pub fn record_group_delete(meta: &mut SyncMeta, group_uuid: &str, now_unix: u64) {
-    let (prev_rev, mut vc) = if let Some(existing) = meta.groups.remove(group_uuid) {
-        (existing.rev, effective_item_vclock(&existing))
+    let (prev_rev, prev_ts, mut vc) = if let Some(existing) = meta.groups.remove(group_uuid) {
+        (
+            existing.rev,
+            Some(existing.updated_at),
+            effective_item_vclock(&existing),
+        )
     } else if let Some(t) = meta
         .tombstones
         .get(group_uuid)
         .filter(|t| t.entity_kind == SyncEntityKind::Group)
     {
-        (t.rev, effective_tombstone_vclock(t))
+        (t.rev, Some(t.deleted_at), effective_tombstone_vclock(t))
     } else {
-        (0, BTreeMap::new())
+        (0, None, BTreeMap::new())
     };
 
     bump_vclock(&mut vc, &meta.device_id);
@@ -697,7 +995,7 @@ pub fn record_group_delete(meta: &mut SyncMeta, group_uuid: &str, now_unix: u64)
         TombstoneRecord {
             entity_kind: SyncEntityKind::Group,
             rev: prev_rev.saturating_add(1),
-            deleted_at: now_unix,
+            deleted_at: monotonic_local_ts(now_unix, prev_ts),
             deleted_by: meta.device_id.clone(),
             vclock: vc,
         },
@@ -927,6 +1225,7 @@ fn order_state_gt(a: &OrderedListSyncState, b: &OrderedListSyncState) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_entry_order_state(
     local_order: Option<&OrderedListSyncState>,
     remote_order: Option<&OrderedListSyncState>,
@@ -935,19 +1234,26 @@ fn merge_entry_order_state(
     local_pre_seq: &[String],
     remote_pre_ids: &HashSet<String>,
     remote_pre_seq: &[String],
+    now_unix: u64,
 ) -> Option<OrderedListSyncState> {
-    let (winner, loser, winner_pre_ids, loser_pre_seq) = match (local_order, remote_order) {
-        (None, None) => return None,
-        (Some(l), None) => (l, None, local_pre_ids, remote_pre_seq),
-        (None, Some(r)) => (r, None, remote_pre_ids, local_pre_seq),
-        (Some(l), Some(r)) => {
-            if order_state_gt(r, l) {
-                (r, Some(l), remote_pre_ids, local_pre_seq)
-            } else {
-                (l, Some(r), local_pre_ids, remote_pre_seq)
+    let clamped_remote = remote_order.map(|r| OrderedListSyncState {
+        items: r.items.clone(),
+        updated_at: clamp_remote_ts(r.updated_at, now_unix),
+        updated_by: r.updated_by.clone(),
+    });
+    let (winner, loser, winner_pre_ids, loser_pre_seq) =
+        match (local_order, clamped_remote.as_ref()) {
+            (None, None) => return None,
+            (Some(l), None) => (l, None, local_pre_ids, remote_pre_seq),
+            (None, Some(r)) => (r, None, remote_pre_ids, local_pre_seq),
+            (Some(l), Some(r)) => {
+                if order_state_gt(r, l) {
+                    (r, Some(l), remote_pre_ids, local_pre_seq)
+                } else {
+                    (l, Some(r), local_pre_ids, remote_pre_seq)
+                }
             }
-        }
-    };
+        };
 
     let mut merged = sanitize_order_items(&winner.items, valid_entry_ids);
     let mut seen: HashSet<String> = merged.iter().cloned().collect();
@@ -988,19 +1294,28 @@ fn merge_entry_order_state(
 
 fn collect_normalized_folder_buckets(
     raw_buckets: &BTreeMap<String, OrderedListSyncState>,
+    clamp_now: Option<u64>,
 ) -> BTreeMap<String, OrderedListSyncState> {
     let mut normalized: BTreeMap<String, OrderedListSyncState> = BTreeMap::new();
     for (raw_key, state) in raw_buckets.iter().take(MAX_FOLDER_ORDER_BUCKETS) {
         let key = normalize_parent_path(raw_key);
+        let candidate = match clamp_now {
+            Some(now) => OrderedListSyncState {
+                items: state.items.clone(),
+                updated_at: clamp_remote_ts(state.updated_at, now),
+                updated_by: state.updated_by.clone(),
+            },
+            None => state.clone(),
+        };
         match normalized.get_mut(&key) {
             Some(existing) => {
-                if order_state_gt(state, existing) {
-                    *existing = state.clone();
+                if order_state_gt(&candidate, existing) {
+                    *existing = candidate;
                 }
             }
             None => {
                 if normalized.len() < MAX_FOLDER_ORDER_BUCKETS {
-                    normalized.insert(key, state.clone());
+                    normalized.insert(key, candidate);
                 }
             }
         }
@@ -1014,9 +1329,10 @@ fn merge_folder_orders_state(
     valid_children: &BTreeMap<String, BTreeSet<String>>,
     local_pre_children: &BTreeMap<String, BTreeSet<String>>,
     remote_pre_children: &BTreeMap<String, BTreeSet<String>>,
+    now_unix: u64,
 ) -> BTreeMap<String, OrderedListSyncState> {
-    let local_norm = collect_normalized_folder_buckets(local_buckets_raw);
-    let remote_norm = collect_normalized_folder_buckets(remote_buckets_raw);
+    let local_norm = collect_normalized_folder_buckets(local_buckets_raw, None);
+    let remote_norm = collect_normalized_folder_buckets(remote_buckets_raw, Some(now_unix));
 
     let mut candidate_keys: BTreeSet<String> = BTreeSet::new();
     for key in local_norm.keys().chain(remote_norm.keys()) {
@@ -1163,6 +1479,7 @@ pub fn merge_sync_state(
         &local_pre_entry_seq,
         &remote_pre_entry_ids,
         &remote_pre_entry_seq,
+        now_unix,
     );
 
     let valid_children = derive_valid_folder_children(local_db);
@@ -1172,11 +1489,13 @@ pub fn merge_sync_state(
         &valid_children,
         &local_pre_folder_children,
         &remote_pre_folder_children,
+        now_unix,
     );
 
+    let pruned = prune_tombstones(local_meta, now_unix, DEFAULT_TOMBSTONE_RETENTION_SECS);
     report.order_changed = local_meta.entry_order != meta_before.entry_order
         || local_meta.folder_orders != meta_before.folder_orders;
-    report.meta_changed = *local_meta != meta_before;
+    report.meta_changed = pruned > 0 || *local_meta != meta_before;
     report
 }
 
@@ -1229,7 +1548,7 @@ fn merge_groups(
             .tombstones
             .get(&uuid)
             .filter(|t| t.entity_kind == SyncEntityKind::Group)
-            .cloned();
+            .map(|t| sanitize_remote_tombstone(t, now_unix));
 
         match (local_item, remote_item) {
             (None, None) => {
@@ -1241,20 +1560,27 @@ fn merge_groups(
                             .insert(uuid, merge_two_tombstones(&lt, &rt));
                     }
                     (None, Some(rt)) => {
-                        let mut normalized = rt;
-                        normalized.vclock = effective_tombstone_vclock(&normalized);
-                        local_meta.tombstones.insert(uuid, normalized);
+                        let is_expired =
+                            now_unix.saturating_sub(rt.deleted_at) > DEFAULT_TOMBSTONE_RETENTION_SECS;
+                        let conflicts_with_other_kind = local_meta
+                            .tombstones
+                            .get(&uuid)
+                            .is_some_and(|existing| existing.entity_kind != SyncEntityKind::Group);
+                        if !is_expired && !conflicts_with_other_kind {
+                            local_meta.tombstones.insert(uuid, rt);
+                        }
                     }
                     _ => {}
                 }
             }
             (None, Some(rg)) => {
-                let mut rs = remote_meta
-                    .groups
-                    .get(&uuid)
-                    .cloned()
-                    .unwrap_or_else(|| fallback_group_state(rg, &remote_meta.device_id, now_unix));
-                rs.vclock = effective_item_vclock(&rs);
+                let actual_hash = compute_group_content_hash(rg);
+                let mut rs = sanitize_remote_item_state(
+                    remote_meta.groups.get(&uuid),
+                    actual_hash,
+                    &remote_meta.device_id,
+                    now_unix,
+                );
 
                 if let Some(lt) = local_tomb {
                     match resolve_active_vs_tombstone(&rs, &lt) {
@@ -1280,6 +1606,7 @@ fn merge_groups(
                     .get(&uuid)
                     .cloned()
                     .unwrap_or_else(|| fallback_group_state(&lg, &local_meta.device_id, now_unix));
+                ls.content_hash = compute_group_content_hash(&lg);
                 ls.vclock = effective_item_vclock(&ls);
 
                 if let Some(rt) = remote_tomb {
@@ -1301,16 +1628,18 @@ fn merge_groups(
             }
             (Some(lg), Some(rg)) => {
                 remove_matching_tombstone(&mut local_meta.tombstones, &uuid, SyncEntityKind::Group);
-                let ls = local_meta
+                let mut ls = local_meta
                     .groups
                     .get(&uuid)
                     .cloned()
                     .unwrap_or_else(|| fallback_group_state(&lg, &local_meta.device_id, now_unix));
-                let rs = remote_meta
-                    .groups
-                    .get(&uuid)
-                    .cloned()
-                    .unwrap_or_else(|| fallback_group_state(rg, &remote_meta.device_id, now_unix));
+                ls.content_hash = compute_group_content_hash(&lg);
+                let rs = sanitize_remote_item_state(
+                    remote_meta.groups.get(&uuid),
+                    compute_group_content_hash(rg),
+                    &remote_meta.device_id,
+                    now_unix,
+                );
 
                 let ls_vc = effective_item_vclock(&ls);
                 let rs_vc = effective_item_vclock(&rs);
@@ -1424,7 +1753,7 @@ fn merge_entries(
             .tombstones
             .get(&uuid)
             .filter(|t| t.entity_kind == SyncEntityKind::Entry)
-            .cloned();
+            .map(|t| sanitize_remote_tombstone(t, now_unix));
 
         match (local_item, remote_item) {
             (None, None) => {
@@ -1436,20 +1765,26 @@ fn merge_entries(
                             .insert(uuid, merge_two_tombstones(&lt, &rt));
                     }
                     (None, Some(rt)) => {
-                        let mut normalized = rt;
-                        normalized.vclock = effective_tombstone_vclock(&normalized);
-                        local_meta.tombstones.insert(uuid, normalized);
+                        let is_expired =
+                            now_unix.saturating_sub(rt.deleted_at) > DEFAULT_TOMBSTONE_RETENTION_SECS;
+                        let conflicts_with_other_kind = local_meta
+                            .tombstones
+                            .get(&uuid)
+                            .is_some_and(|existing| existing.entity_kind != SyncEntityKind::Entry);
+                        if !is_expired && !conflicts_with_other_kind {
+                            local_meta.tombstones.insert(uuid, rt);
+                        }
                     }
                     _ => {}
                 }
             }
             (None, Some(re)) => {
-                let mut rs = remote_meta
-                    .entries
-                    .get(&uuid)
-                    .cloned()
-                    .unwrap_or_else(|| fallback_entry_state(re, &remote_meta.device_id, now_unix));
-                rs.vclock = effective_item_vclock(&rs);
+                let mut rs = sanitize_remote_item_state(
+                    remote_meta.entries.get(&uuid),
+                    compute_entry_content_hash(re),
+                    &remote_meta.device_id,
+                    now_unix,
+                );
 
                 if let Some(lt) = local_tomb {
                     match resolve_active_vs_tombstone(&rs, &lt) {
@@ -1476,6 +1811,7 @@ fn merge_entries(
                     .get(&uuid)
                     .cloned()
                     .unwrap_or_else(|| fallback_entry_state(&le, &local_meta.device_id, now_unix));
+                ls.content_hash = compute_entry_content_hash(&le);
                 ls.vclock = effective_item_vclock(&ls);
 
                 if let Some(rt) = remote_tomb {
@@ -1498,16 +1834,18 @@ fn merge_entries(
             }
             (Some(le), Some(re)) => {
                 remove_matching_tombstone(&mut local_meta.tombstones, &uuid, SyncEntityKind::Entry);
-                let ls = local_meta
+                let mut ls = local_meta
                     .entries
                     .get(&uuid)
                     .cloned()
                     .unwrap_or_else(|| fallback_entry_state(&le, &local_meta.device_id, now_unix));
-                let rs = remote_meta
-                    .entries
-                    .get(&uuid)
-                    .cloned()
-                    .unwrap_or_else(|| fallback_entry_state(re, &remote_meta.device_id, now_unix));
+                ls.content_hash = compute_entry_content_hash(&le);
+                let rs = sanitize_remote_item_state(
+                    remote_meta.entries.get(&uuid),
+                    compute_entry_content_hash(re),
+                    &remote_meta.device_id,
+                    now_unix,
+                );
 
                 let ls_vc = effective_item_vclock(&ls);
                 let rs_vc = effective_item_vclock(&rs);
@@ -1624,7 +1962,7 @@ fn merge_entries(
                     let copy_state = ItemSyncState {
                         rev: loser_state.rev,
                         updated_at: loser_state.updated_at,
-                        updated_by: loser_state.updated_by,
+                        updated_by: loser_state.updated_by.clone(),
                         content_hash: compute_entry_content_hash(&conflict_copy),
                         vclock: loser_pre_vc,
                     };

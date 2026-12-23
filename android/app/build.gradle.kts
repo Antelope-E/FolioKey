@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
@@ -10,11 +11,27 @@ val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val hasReleaseKeystore = if (keystorePropertiesFile.isFile) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
-    listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all { key ->
+    val allPresent = listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all { key ->
         !keystoreProperties.getProperty(key).isNullOrBlank()
     }
+    val storeFilePath = keystoreProperties.getProperty("storeFile")
+    allPresent && !storeFilePath.isNullOrBlank() && rootProject.file(storeFilePath).isFile
 } else {
     false
+}
+
+val strictReleaseSigning = providers.gradleProperty("strictReleaseSigning")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+val allowDebugSigningForRelease = providers.gradleProperty("allowDebugSigningForRelease")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false) && !strictReleaseSigning
+val isReleaseTaskRequested = gradle.startParameter.taskNames.any { rawTask ->
+    val task = rawTask.substringAfterLast(':')
+    task.contains("Release", ignoreCase = true) ||
+        task.equals("assemble", ignoreCase = true) ||
+        task.equals("bundle", ignoreCase = true) ||
+        task.equals("build", ignoreCase = true)
 }
 
 android {
@@ -25,8 +42,8 @@ android {
         applicationId = "com.antelopee.foliokey"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.0"
+        versionCode = 6
+        versionName = "1.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -44,26 +61,24 @@ android {
         }
     }
 
-    val strictReleaseSigning = providers.gradleProperty("strictReleaseSigning")
-        .map { it.equals("true", ignoreCase = true) }
-        .getOrElse(false)
-
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                if (strictReleaseSigning) {
+            signingConfig = when {
+                hasReleaseKeystore -> signingConfigs.getByName("release")
+                allowDebugSigningForRelease -> {
+                    logger.warn(
+                        "WARNING: allowDebugSigningForRelease=true; release build falls back to debug signing.",
+                    )
+                    signingConfigs.getByName("debug")
+                }
+                strictReleaseSigning || isReleaseTaskRequested -> {
                     throw org.gradle.api.GradleException(
-                        "strictReleaseSigning=true requires valid android/keystore.properties.",
+                        "Release build requires valid android/keystore.properties and an existing keystore file. Pass -PallowDebugSigningForRelease=true only for local testing.",
                     )
                 }
-                logger.warn(
-                    "WARNING: android/keystore.properties missing or incomplete; release build falls back to debug signing.",
-                )
-                signingConfigs.getByName("debug")
+                else -> null
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -77,10 +92,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -89,6 +100,22 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+tasks.matching { it.name.contains("Release", ignoreCase = true) }.configureEach {
+    doFirst {
+        if (!hasReleaseKeystore && !allowDebugSigningForRelease) {
+            throw org.gradle.api.GradleException(
+                "Release build requires valid android/keystore.properties and an existing keystore file.",
+            )
         }
     }
 }

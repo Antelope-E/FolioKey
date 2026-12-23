@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
-use crate::folder::parse_group_path;
+use crate::folder::{
+    group_path_depth_exceeds_max, normalize_group_path_lossless, parse_group_path,
+    MAX_FOLDER_DEPTH,
+};
 use crate::model::{VaultDb, VaultEntry, VaultGroup};
 use crate::otp::{decode_base32_secret, OtpAlgorithm, DEFAULT_TOTP_PERIOD, STEAM_DIGITS};
 
@@ -31,6 +34,11 @@ pub struct ImportSummary {
 }
 
 fn normalize_folder_path(raw_path: &str) -> Result<String> {
+    if group_path_depth_exceeds_max(raw_path) {
+        return Err(CoreError::InvalidFolderPath(format!(
+            "folder path exceeds maximum depth of {MAX_FOLDER_DEPTH}"
+        )));
+    }
     let segments = parse_group_path(raw_path);
     if segments.is_empty() {
         return Err(CoreError::InvalidFolderPath(raw_path.to_owned()));
@@ -181,7 +189,7 @@ pub fn ensure_group_path(db: &mut VaultDb, raw_path: &str) -> Result<String> {
     if let Some(existing) = db
         .groups
         .iter()
-        .find(|g| parse_group_path(&g.name).join("/") == normalized)
+        .find(|g| normalize_group_path_lossless(&g.name) == normalized)
     {
         return Ok(existing.uuid.clone());
     }
@@ -213,21 +221,25 @@ pub fn rename_folder_prefix(db: &mut VaultDb, old_prefix: &str, new_prefix: &str
     }
 
     let old_child_prefix = format!("{old_norm}/");
+    let mut planned_renames: Vec<Option<String>> = Vec::with_capacity(db.groups.len());
     let mut renamed_count = 0usize;
-    let mut was_renamed = Vec::with_capacity(db.groups.len());
 
-    for group in &mut db.groups {
-        let g_norm = parse_group_path(&group.name).join("/");
+    for group in &db.groups {
+        let g_norm = normalize_group_path_lossless(&group.name);
         if g_norm == old_norm {
-            group.name = new_norm.clone();
+            planned_renames.push(Some(new_norm.clone()));
             renamed_count += 1;
-            was_renamed.push(true);
         } else if let Some(rest) = g_norm.strip_prefix(&old_child_prefix) {
-            group.name = format!("{new_norm}/{rest}");
+            let candidate = format!("{new_norm}/{rest}");
+            if group_path_depth_exceeds_max(&candidate) {
+                return Err(CoreError::InvalidFolderPath(format!(
+                    "renamed folder path exceeds maximum depth of {MAX_FOLDER_DEPTH}"
+                )));
+            }
+            planned_renames.push(Some(candidate));
             renamed_count += 1;
-            was_renamed.push(true);
         } else {
-            was_renamed.push(false);
+            planned_renames.push(None);
         }
     }
 
@@ -235,18 +247,28 @@ pub fn rename_folder_prefix(db: &mut VaultDb, old_prefix: &str, new_prefix: &str
         return Ok(0);
     }
 
+    let mut was_renamed = Vec::with_capacity(planned_renames.len());
+    for (group, target_name) in db.groups.iter_mut().zip(planned_renames) {
+        if let Some(name) = target_name {
+            group.name = name;
+            was_renamed.push(true);
+        } else {
+            was_renamed.push(false);
+        }
+    }
+
     // Resolve path collisions, preferring pre-existing untouched groups as canonical UUIDs.
     let mut canonical_by_path: HashMap<String, String> = HashMap::new();
     for (group, &renamed) in db.groups.iter().zip(was_renamed.iter()) {
         if !renamed {
-            let norm = parse_group_path(&group.name).join("/");
+            let norm = normalize_group_path_lossless(&group.name);
             canonical_by_path
                 .entry(norm)
                 .or_insert_with(|| group.uuid.clone());
         }
     }
     for group in &db.groups {
-        let norm = parse_group_path(&group.name).join("/");
+        let norm = normalize_group_path_lossless(&group.name);
         canonical_by_path
             .entry(norm)
             .or_insert_with(|| group.uuid.clone());
@@ -257,10 +279,10 @@ pub fn rename_folder_prefix(db: &mut VaultDb, old_prefix: &str, new_prefix: &str
     let mut kept_uuids = HashSet::new();
 
     for group in db.groups.drain(..) {
-        let norm = parse_group_path(&group.name).join("/");
+        let norm = normalize_group_path_lossless(&group.name);
         if let Some(canonical_uuid) = canonical_by_path.get(&norm) {
             if &group.uuid != canonical_uuid {
-                uuid_remap.insert(group.uuid, canonical_uuid.clone());
+                uuid_remap.insert(group.uuid.clone(), canonical_uuid.clone());
                 continue;
             }
         }
@@ -294,9 +316,9 @@ pub fn delete_folder_prefix(db: &mut VaultDb, prefix: &str) -> Result<usize> {
     let mut remaining_groups = Vec::with_capacity(db.groups.len());
 
     for group in db.groups.drain(..) {
-        let g_norm = parse_group_path(&group.name).join("/");
+        let g_norm = normalize_group_path_lossless(&group.name);
         if g_norm == norm_prefix || g_norm.starts_with(&child_prefix) {
-            deleted_uuids.insert(group.uuid);
+            deleted_uuids.insert(group.uuid.clone());
         } else {
             remaining_groups.push(group);
         }
@@ -324,7 +346,7 @@ pub fn merge_vault_db(
     let mut target_group_uuids: HashSet<String> = HashSet::new();
     for group in &target.groups {
         target_group_uuids.insert(group.uuid.clone());
-        let norm = parse_group_path(&group.name).join("/");
+        let norm = normalize_group_path_lossless(&group.name);
         if !norm.is_empty() {
             target_group_by_path
                 .entry(norm)
@@ -334,7 +356,7 @@ pub fn merge_vault_db(
 
     let mut group_remap: HashMap<String, String> = HashMap::new();
     for group in &incoming.groups {
-        let norm = parse_group_path(&group.name).join("/");
+        let norm = normalize_group_path_lossless(&group.name);
         if norm.is_empty() {
             continue;
         }
@@ -423,6 +445,10 @@ pub fn merge_vault_db(
             entry_index_by_uuid.insert(uuid, new_idx);
             summary.added += 1;
         }
+    }
+
+    for (k, v) in &incoming.extra {
+        target.extra.entry(k.clone()).or_insert_with(|| v.clone());
     }
 
     summary

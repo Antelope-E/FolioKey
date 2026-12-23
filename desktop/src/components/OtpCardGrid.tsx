@@ -101,10 +101,12 @@ export function OtpCardGrid({
 }: OtpCardGridProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [gridWidth, setGridWidth] = useState(0);
+  const [visibleUuids, setVisibleUuids] = useState<Set<string>>(() => new Set());
   const gridContainerRef = useRef<HTMLDivElement>(null);
   const lastDragEndAtRef = useRef(0);
 
   const canDrag = sortMode === "custom" && searchQuery.trim() === "";
+  const useVisibilityPause = entries.length > 100;
 
   // 220ms hold differentiates dragging from quick click-to-copy cleanly.
   const sensors = useSensors(
@@ -116,7 +118,7 @@ export function OtpCardGrid({
     })
   );
 
-  // Measure actual grid width so explicit 4-col never crushes cards under narrow window + expanded sidebar.
+  // Bind ResizeObserver once on the permanently mounted outer container.
   useEffect(() => {
     const el = gridContainerRef.current;
     if (!el || typeof ResizeObserver === "undefined") {
@@ -133,7 +135,51 @@ export function OtpCardGrid({
     return () => {
       observer.disconnect();
     };
-  }, [entries.length]);
+  }, []);
+
+  // Pause 1Hz subscriptions & CSS animations for off-screen cards in large vaults (>100 entries).
+  useEffect(() => {
+    if (!useVisibilityPause || typeof IntersectionObserver === "undefined") {
+      setVisibleUuids((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const container = gridContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const visibleSet = new Set<string>();
+    const io = new IntersectionObserver(
+      (obsEntries) => {
+        let changed = false;
+        for (const item of obsEntries) {
+          const uuid = (item.target as HTMLElement).dataset.entryUuid;
+          if (!uuid) {
+            continue;
+          }
+          if (item.isIntersecting) {
+            if (!visibleSet.has(uuid)) {
+              visibleSet.add(uuid);
+              changed = true;
+            }
+          } else if (visibleSet.delete(uuid)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setVisibleUuids(new Set(visibleSet));
+        }
+      },
+      { root: container.parentElement, rootMargin: "200px 0px" }
+    );
+
+    const nodes = container.querySelectorAll<HTMLElement>("[data-entry-uuid]");
+    for (const node of nodes) {
+      io.observe(node);
+    }
+    return () => {
+      io.disconnect();
+    };
+  }, [useVisibilityPause, entries, gridColumns, cardDensity]);
 
   // Memoize per-entry group labels so `OtpCard` React.memo receives stable array references.
   const groupNamesByEntry = useMemo(() => {
@@ -196,7 +242,10 @@ export function OtpCardGrid({
 
   if (entries.length === 0) {
     return (
-      <div className="h-full flex flex-col items-center justify-center text-center px-6">
+      <div
+        ref={gridContainerRef}
+        className="w-full h-full flex flex-col items-center justify-center text-center px-6"
+      >
         <p className="text-sm font-medium text-ink">
           {searchQuery ? "没有匹配当前搜索条件的账号" : "当前分组暂无动态码条目"}
         </p>
@@ -263,6 +312,7 @@ export function OtpCardGrid({
                   syncEpoch={syncEpoch}
                   nextOtpMode={nextOtpMode}
                   nextOtpThresholdSecs={nextOtpThresholdSecs}
+                  paused={useVisibilityPause && !visibleUuids.has(entry.uuid)}
                   onCardCopy={guardedCardCopy}
                   onDirectCopy={directCopy}
                   onToggleFavorite={onToggleFavorite}

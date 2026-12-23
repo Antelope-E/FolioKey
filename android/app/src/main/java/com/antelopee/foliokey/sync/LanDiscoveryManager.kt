@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
+data class LanEndpointCandidate(
+    val host: String,
+    val port: Int,
+)
+
 data class DiscoveredLanDesktop(
     val deviceId: String,
     val deviceName: String,
@@ -39,6 +45,7 @@ data class DiscoveredLanDesktop(
     val port: Int,
     val protocolVersion: String,
     val serviceName: String,
+    val candidateEndpoints: List<LanEndpointCandidate> = listOf(LanEndpointCandidate(host, port)),
 )
 
 /**
@@ -52,8 +59,16 @@ class LanDiscoveryManager(context: Context) {
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    private data class ResolvedServiceRecord(
+        val deviceId: String,
+        val deviceName: String,
+        val protocolVersion: String,
+        val serviceName: String,
+        val candidates: List<LanEndpointCandidate>,
+    )
+
     private val stateLock = Any()
-    private val discoveredByServiceName = LinkedHashMap<String, DiscoveredLanDesktop>()
+    private val discoveredByServiceName = LinkedHashMap<String, ResolvedServiceRecord>()
     private val activeHolders = HashSet<String>()
     private val probeSeq = AtomicLong(0L)
 
@@ -164,7 +179,10 @@ class LanDiscoveryManager(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val job = SupervisorJob()
             val scope = CoroutineScope(job + Dispatchers.IO + legacyExceptionHandler)
-            val channel = Channel<NsdServiceInfo>(Channel.UNLIMITED)
+            val channel = Channel<NsdServiceInfo>(
+                capacity = LEGACY_RESOLVE_CHANNEL_CAPACITY,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST,
+            )
             legacyScope = scope
             legacyResolveChannel = channel
             legacyWorkerJob = scope.launch {
@@ -179,7 +197,7 @@ class LanDiscoveryManager(context: Context) {
                         null
                     }
                     if (resolved != null) {
-                        runCatching { handleResolvedService(resolved) }
+                        runCatching { handleResolvedService(resolved, generation) }
                     }
                 }
             }
@@ -317,7 +335,7 @@ class LanDiscoveryManager(context: Context) {
             override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
                 val active = synchronized(stateLock) { discoveryGeneration == generation }
                 if (!active) return
-                runCatching { handleResolvedService(updatedInfo) }
+                runCatching { handleResolvedService(updatedInfo, generation) }
             }
 
             override fun onServiceLost() {
@@ -332,7 +350,17 @@ class LanDiscoveryManager(context: Context) {
                 api34Callbacks.remove(key, this)
             }
         }
-        api34Callbacks[key] = callback
+        val accepted = synchronized(stateLock) {
+            if (discoveryGeneration != generation) {
+                false
+            } else if (!api34Callbacks.containsKey(key) && api34Callbacks.size >= MAX_API34_CALLBACKS) {
+                false
+            } else {
+                api34Callbacks[key] = callback
+                true
+            }
+        }
+        if (!accepted) return
         try {
             manager.registerServiceInfoCallback(serviceInfo, executor, callback)
         } catch (_: Throwable) {
@@ -367,38 +395,67 @@ class LanDiscoveryManager(context: Context) {
         }
     }
 
-    private fun handleResolvedService(info: NsdServiceInfo) {
+    private fun handleResolvedService(info: NsdServiceInfo, generation: Long) {
         val ver = readTxtAttr(info, "ver")
         val deviceId = readTxtAttr(info, "id")
         val deviceName = readTxtAttr(info, "name").ifBlank { info.serviceName.orEmpty() }
         val port = info.port
-        val host = extractIpv4Host(info) ?: return
+        val hosts = extractIpv4Hosts(info)
+        if (hosts.isEmpty()) return
 
         if (ver != SUPPORTED_TXT_VERSION || deviceId.isBlank() || port !in 1..65535) {
             return
         }
 
         val key = info.serviceName?.ifBlank { deviceId } ?: deviceId
-        val entry = DiscoveredLanDesktop(
+        val candidates = hosts.map { LanEndpointCandidate(host = it, port = port) }
+        val record = ResolvedServiceRecord(
             deviceId = deviceId,
             deviceName = deviceName.ifBlank { deviceId },
-            host = host,
-            port = port,
             protocolVersion = ver,
             serviceName = key,
+            candidates = candidates,
         )
         synchronized(stateLock) {
-            discoveredByServiceName[key] = entry
+            if (discoveryGeneration != generation) return
+            if (!discoveredByServiceName.containsKey(key) &&
+                discoveredByServiceName.size >= MAX_DISCOVERED_SERVICES
+            ) {
+                return
+            }
+            discoveredByServiceName[key] = record
             publishDiscoveredLocked()
         }
     }
 
     private fun publishDiscoveredLocked() {
-        val deduped = LinkedHashMap<String, DiscoveredLanDesktop>()
-        for (item in discoveredByServiceName.values) {
-            deduped[item.deviceId] = item
+        val merged = LinkedHashMap<String, DiscoveredLanDesktop>()
+        for (record in discoveredByServiceName.values) {
+            val existing = merged[record.deviceId]
+            if (existing == null) {
+                val boundedCandidates = record.candidates
+                    .distinct()
+                    .take(MAX_CANDIDATE_ENDPOINTS_PER_DEVICE)
+                val primary = boundedCandidates.firstOrNull() ?: continue
+                merged[record.deviceId] = DiscoveredLanDesktop(
+                    deviceId = record.deviceId,
+                    deviceName = record.deviceName,
+                    host = primary.host,
+                    port = primary.port,
+                    protocolVersion = record.protocolVersion,
+                    serviceName = record.serviceName,
+                    candidateEndpoints = boundedCandidates,
+                )
+            } else if (existing.candidateEndpoints.size < MAX_CANDIDATE_ENDPOINTS_PER_DEVICE) {
+                val combined = (existing.candidateEndpoints + record.candidates)
+                    .distinct()
+                    .take(MAX_CANDIDATE_ENDPOINTS_PER_DEVICE)
+                if (combined.size != existing.candidateEndpoints.size) {
+                    merged[record.deviceId] = existing.copy(candidateEndpoints = combined)
+                }
+            }
         }
-        _discovered.value = deduped.values.sortedBy { it.deviceName.lowercase() }
+        _discovered.value = merged.values.sortedBy { it.deviceName.lowercase() }
     }
 
     private fun readTxtAttr(info: NsdServiceInfo, key: String): String {
@@ -406,24 +463,41 @@ class LanDiscoveryManager(context: Context) {
         return runCatching { raw.toString(Charsets.UTF_8).trim() }.getOrDefault("")
     }
 
-    private fun extractIpv4Host(info: NsdServiceInfo): String? {
+    private fun extractIpv4Hosts(info: NsdServiceInfo): List<String> {
         val candidates: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             info.hostAddresses
         } else {
             @Suppress("DEPRECATION")
             listOfNotNull(info.host)
         }
+        val out = LinkedHashSet<String>()
         for (addr in candidates) {
-            if (addr is Inet4Address &&
-                !addr.isLoopbackAddress &&
-                !addr.isAnyLocalAddress &&
-                !addr.isMulticastAddress
-            ) {
-                val hostStr = addr.hostAddress?.substringBefore('%')?.trim()
-                if (!hostStr.isNullOrEmpty()) return hostStr
+            if (!isRfc1918PrivateIpv4(addr)) continue
+            val hostStr = addr.hostAddress?.substringBefore('%')?.trim()
+            if (!hostStr.isNullOrEmpty()) {
+                out.add(hostStr)
+                if (out.size >= MAX_CANDIDATE_ENDPOINTS_PER_DEVICE) break
             }
         }
-        return null
+        return out.toList()
+    }
+
+    private fun isRfc1918PrivateIpv4(addr: InetAddress): Boolean {
+        if (addr !is Inet4Address ||
+            addr.isLoopbackAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isMulticastAddress ||
+            addr.isLinkLocalAddress
+        ) {
+            return false
+        }
+        val bytes = addr.address
+        if (bytes.size != 4) return false
+        val o0 = bytes[0].toInt() and 0xFF
+        val o1 = bytes[1].toInt() and 0xFF
+        return o0 == 10 ||
+            (o0 == 172 && o1 in 16..31) ||
+            (o0 == 192 && o1 == 168)
     }
 
     private fun matchesServiceType(serviceType: String?): Boolean {
@@ -439,5 +513,9 @@ class LanDiscoveryManager(context: Context) {
         private const val SUPPORTED_TXT_VERSION = "1"
         private const val MULTICAST_LOCK_TAG = "foliokey:lan_sync_mdns"
         private const val RESOLVE_TIMEOUT_MS = 4_000L
+        private const val MAX_DISCOVERED_SERVICES = 64
+        private const val MAX_API34_CALLBACKS = 64
+        private const val LEGACY_RESOLVE_CHANNEL_CAPACITY = 64
+        private const val MAX_CANDIDATE_ENDPOINTS_PER_DEVICE = 8
     }
 }

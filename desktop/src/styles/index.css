@@ -175,14 +175,12 @@
 
 .fk-bar-drain {
   transform-origin: left center;
-  will-change: transform;
   animation-name: fk-bar-drain;
   animation-timing-function: linear;
   animation-fill-mode: forwards;
 }
 
 .fk-ring-drain {
-  will-change: stroke-dashoffset;
   animation-name: fk-ring-drain;
   animation-timing-function: linear;
   animation-fill-mode: forwards;

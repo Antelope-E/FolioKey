@@ -35,10 +35,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,11 +80,15 @@ fun EntryEditorSheet(
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isEditing = editingEntry != null
+    val isOtherTypeEditing = editingEntry?.otpType == FfiOtpType.OTHER
     val sourceInput = if (editingEntry == null) initialPrefill else null
 
     var otpauthUri by remember(editingEntry, initialPrefill) { mutableStateOf("") }
     var otpType by remember(editingEntry, initialPrefill) {
-        mutableStateOf(editingEntry?.otpType ?: sourceInput?.otpType ?: FfiOtpType.TOTP)
+        val candidate = editingEntry?.otpType ?: sourceInput?.otpType ?: FfiOtpType.TOTP
+        mutableStateOf(
+            if (editingEntry == null && candidate == FfiOtpType.OTHER) FfiOtpType.TOTP else candidate,
+        )
     }
     var issuer by remember(editingEntry, initialPrefill) {
         mutableStateOf(editingEntry?.issuer ?: sourceInput?.issuer.orEmpty())
@@ -125,6 +131,14 @@ fun EntryEditorSheet(
         mutableStateOf(rawAlgo?.ifBlank { "SHA1" } ?: "SHA1")
     }
     var errorMsg by remember(editingEntry, initialPrefill) { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            otpauthUri = ""
+            secret = ""
+            showSecret = false
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -175,6 +189,10 @@ fun EntryEditorSheet(
                         onClick = {
                             scope.launch {
                                 onParseOtpauthUri(otpauthUri).onSuccess { parsed ->
+                                    if (parsed.otpType == FfiOtpType.OTHER) {
+                                        errorMsg = "暂不支持创建非标准 OTP 类型账号"
+                                        return@onSuccess
+                                    }
                                     otpType = parsed.otpType
                                     issuer = parsed.issuer
                                     name = parsed.name
@@ -199,22 +217,37 @@ fun EntryEditorSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            FolioSegmentedControl(
-                items = listOf(
-                    FfiOtpType.TOTP to "时间码 (TOTP)",
-                    FfiOtpType.HOTP to "计数码 (HOTP)",
-                    FfiOtpType.STEAM to "Steam",
-                ),
-                selectedValue = otpType,
-                onSelect = { type ->
-                    otpType = type
-                    if (type == FfiOtpType.STEAM && digitsText == "6") {
-                        digitsText = "5"
-                    } else if (type != FfiOtpType.STEAM && digitsText == "5") {
-                        digitsText = "6"
-                    }
-                },
-            )
+            if (isOtherTypeEditing) {
+                Surface(
+                    color = fk.input,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "非标准 OTP 类型（只读）：仅可修改发行商、账号名、备注与所属目录，原始密钥与算法参数将完整保留。",
+                        color = fk.textSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            } else {
+                FolioSegmentedControl(
+                    items = listOf(
+                        FfiOtpType.TOTP to "时间码 (TOTP)",
+                        FfiOtpType.HOTP to "计数码 (HOTP)",
+                        FfiOtpType.STEAM to "Steam",
+                    ),
+                    selectedValue = otpType,
+                    onSelect = { type ->
+                        otpType = type
+                        if (type == FfiOtpType.STEAM && digitsText == "6") {
+                            digitsText = "5"
+                        } else if (type != FfiOtpType.STEAM && digitsText == "5") {
+                            digitsText = "6"
+                        }
+                    },
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -242,37 +275,39 @@ fun EntryEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            if (!isOtherTypeEditing) {
+                Spacer(modifier = Modifier.height(10.dp))
 
-            OutlinedTextField(
-                value = secret,
-                onValueChange = {
-                    secret = it
-                    errorMsg = null
-                },
-                label = {
-                    Text(if (isEditing) "密钥（留空保留原密钥）" else "密钥（Secret）")
-                },
-                singleLine = true,
-                visualTransformation = if (showSecret) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
-                        Icon(
-                            imageVector = if (showSecret) {
-                                Icons.Outlined.VisibilityOff
-                            } else {
-                                Icons.Outlined.Visibility
-                            },
-                            contentDescription = if (showSecret) "隐藏密钥" else "显示密钥",
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = {
+                        secret = it
+                        errorMsg = null
+                    },
+                    label = {
+                        Text(if (isEditing) "密钥（留空保留原密钥）" else "密钥（Secret）")
+                    },
+                    singleLine = true,
+                    visualTransformation = if (showSecret) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showSecret = !showSecret }) {
+                            Icon(
+                                imageVector = if (showSecret) {
+                                    Icons.Outlined.VisibilityOff
+                                } else {
+                                    Icons.Outlined.Visibility
+                                },
+                                contentDescription = if (showSecret) "隐藏密钥" else "显示密钥",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -368,65 +403,67 @@ fun EntryEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            if (!isOtherTypeEditing) {
+                Spacer(modifier = Modifier.height(6.dp))
 
-            TextButton(
-                onClick = { showAdvanced = !showAdvanced },
-                modifier = Modifier.align(Alignment.Start),
-            ) {
-                Icon(
-                    imageVector = if (showAdvanced) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    contentDescription = null,
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("高级算法参数")
-            }
-
-            AnimatedVisibility(visible = showAdvanced) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        OutlinedTextField(
-                            value = digitsText,
-                            onValueChange = { digitsText = it.filter(Char::isDigit) },
-                            label = { Text("位数") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (otpType == FfiOtpType.HOTP) {
-                            OutlinedTextField(
-                                value = counterText,
-                                onValueChange = { counterText = it.filter(Char::isDigit) },
-                                label = { Text("初始计数") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                        } else {
-                            OutlinedTextField(
-                                value = periodText,
-                                onValueChange = { periodText = it.filter(Char::isDigit) },
-                                label = { Text("周期（秒）") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    FolioSegmentedControl(
-                        items = listOf(
-                            "SHA1" to "SHA1",
-                            "SHA256" to "SHA256",
-                            "SHA512" to "SHA512",
-                        ),
-                        selectedValue = algorithm.uppercase(),
-                        onSelect = { algorithm = it },
+                TextButton(
+                    onClick = { showAdvanced = !showAdvanced },
+                    modifier = Modifier.align(Alignment.Start),
+                ) {
+                    Icon(
+                        imageVector = if (showAdvanced) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = null,
                     )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("高级算法参数")
+                }
+
+                AnimatedVisibility(visible = showAdvanced) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            OutlinedTextField(
+                                value = digitsText,
+                                onValueChange = { digitsText = it.filter(Char::isDigit) },
+                                label = { Text("位数") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (otpType == FfiOtpType.HOTP) {
+                                OutlinedTextField(
+                                    value = counterText,
+                                    onValueChange = { counterText = it.filter(Char::isDigit) },
+                                    label = { Text("初始计数") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                OutlinedTextField(
+                                    value = periodText,
+                                    onValueChange = { periodText = it.filter(Char::isDigit) },
+                                    label = { Text("周期（秒）") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        FolioSegmentedControl(
+                            items = listOf(
+                                "SHA1" to "SHA1",
+                                "SHA256" to "SHA256",
+                                "SHA512" to "SHA512",
+                            ),
+                            selectedValue = algorithm.uppercase(),
+                            onSelect = { algorithm = it },
+                        )
+                    }
                 }
             }
 
@@ -459,8 +496,40 @@ fun EntryEditorSheet(
                             errorMsg = "请至少填写发行商或账号名"
                             return@Button
                         }
+                        val pendingGroup = newGroupInput.trim().trim('/')
+                        val finalGroups = buildList {
+                            addAll(selectedGroups)
+                            if (pendingGroup.isNotEmpty() && pendingGroup !in selectedGroups) {
+                                add(pendingGroup)
+                            }
+                        }
+
+                        if (isOtherTypeEditing) {
+                            onSave(
+                                editingEntry?.uuid,
+                                FfiEntryInput(
+                                    otpType = FfiOtpType.OTHER,
+                                    name = name.trim(),
+                                    issuer = issuer.trim(),
+                                    secret = null,
+                                    note = note.trim(),
+                                    favorite = editingEntry?.favorite ?: false,
+                                    groups = finalGroups,
+                                    digits = null,
+                                    period = null,
+                                    counter = null,
+                                    algorithm = null,
+                                ),
+                            )
+                            return@Button
+                        }
+
                         if (!isEditing && secret.isBlank()) {
                             errorMsg = "新增账号时密钥不能为空"
+                            return@Button
+                        }
+                        if (!isEditing && otpType == FfiOtpType.OTHER) {
+                            errorMsg = "新建账号不支持非标准 OTP 类型"
                             return@Button
                         }
                         val digits = digitsText.toUIntOrNull()?.takeIf { it in 4u..10u }
@@ -483,14 +552,6 @@ fun EntryEditorSheet(
                             }
                         } else {
                             null
-                        }
-
-                        val pendingGroup = newGroupInput.trim().trim('/')
-                        val finalGroups = buildList {
-                            addAll(selectedGroups)
-                            if (pendingGroup.isNotEmpty() && pendingGroup !in selectedGroups) {
-                                add(pendingGroup)
-                            }
                         }
 
                         onSave(

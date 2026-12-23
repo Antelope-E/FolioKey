@@ -119,9 +119,6 @@ fun LanSyncScreen(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            latestOnStart()
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             latestOnStop()

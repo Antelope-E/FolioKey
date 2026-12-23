@@ -20,6 +20,54 @@ pub const SLOT_TYPE_PASSWORD: u8 = 1;
 /// Biometric / hardware keystore slot type identifier.
 pub const SLOT_TYPE_BIOMETRIC: u8 = 2;
 
+/// Maximum number of entries permitted in a vault database during sync/validation.
+pub const MAX_VAULT_ENTRIES: usize = 10_000;
+
+/// Maximum number of groups permitted in a vault database during sync/validation.
+pub const MAX_VAULT_GROUPS: usize = 4_096;
+
+/// Maximum byte length permitted for entry `name` or `issuer` fields during validation.
+pub const MAX_NAME_ISSUER_BYTES: usize = 512;
+
+/// Maximum byte length permitted for entry `note` fields during validation.
+pub const MAX_NOTE_BYTES: usize = 16 * 1024;
+
+/// Maximum byte length permitted for entry `icon` payloads during validation.
+pub const MAX_ICON_BYTES: usize = 512 * 1024;
+
+/// Iteratively overwrites all strings and object keys/values within a `serde_json::Value`
+/// with zeroes using an explicit stack (safe against deeply nested JSON).
+pub fn zeroize_json_value(value: &mut serde_json::Value) {
+    let mut stack = vec![std::mem::take(value)];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::String(mut s) => s.zeroize(),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (mut k, v) in map {
+                    k.zeroize();
+                    stack.push(v);
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
+        }
+    }
+}
+
+pub(crate) fn zeroize_json_map(map: &mut BTreeMap<String, serde_json::Value>) {
+    let drained = std::mem::take(map);
+    for (mut k, mut v) in drained {
+        k.zeroize();
+        zeroize_json_value(&mut v);
+    }
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -193,6 +241,13 @@ pub struct CipherParams {
     pub tag: String,
 }
 
+impl Zeroize for CipherParams {
+    fn zeroize(&mut self) {
+        self.nonce.zeroize();
+        self.tag.zeroize();
+    }
+}
+
 /// Password-based scrypt key wrapping slot (`type = 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PasswordSlot {
@@ -211,6 +266,16 @@ pub struct PasswordSlot {
     pub is_backup: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Zeroize for PasswordSlot {
+    fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        self.key.zeroize();
+        self.key_params.zeroize();
+        self.salt.zeroize();
+        zeroize_json_map(&mut self.extra);
+    }
 }
 
 /// Key slot union supporting password slots while safely ignoring non-password slots.
@@ -316,6 +381,12 @@ impl Zeroize for VaultDb {
         for entry in &mut self.entries {
             entry.zeroize();
         }
+        self.entries.clear();
+        for group in &mut self.groups {
+            group.zeroize();
+        }
+        self.groups.clear();
+        zeroize_json_map(&mut self.extra);
     }
 }
 
@@ -377,12 +448,19 @@ impl fmt::Debug for VaultEntry {
 
 impl Zeroize for VaultEntry {
     fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        self.entry_type.zeroize();
         self.name.zeroize();
         self.issuer.zeroize();
         self.note.zeroize();
         self.icon.zeroize();
         self.icon_mime.zeroize();
         self.info.zeroize();
+        for group_uuid in &mut self.groups {
+            group_uuid.zeroize();
+        }
+        self.groups.clear();
+        zeroize_json_map(&mut self.extra);
     }
 }
 
@@ -395,7 +473,7 @@ impl Drop for VaultEntry {
 impl ZeroizeOnDrop for VaultEntry {}
 
 /// OTP algorithm configuration and secret material for a [`VaultEntry`].
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OtpInfo {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub secret: OtpSecret,
@@ -404,27 +482,42 @@ pub struct OtpInfo {
         deserialize_with = "deserialize_null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    #[zeroize(skip)]
     pub algo: String,
     #[serde(
         default,
         deserialize_with = "deserialize_null_default",
         skip_serializing_if = "is_zero_u32"
     )]
-    #[zeroize(skip)]
     pub digits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[zeroize(skip)]
     pub period: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[zeroize(skip)]
     pub counter: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<OtpSecret>,
     #[serde(flatten)]
-    #[zeroize(skip)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+
+impl Zeroize for OtpInfo {
+    fn zeroize(&mut self) {
+        self.secret.zeroize();
+        self.algo.zeroize();
+        self.digits.zeroize();
+        self.period.zeroize();
+        self.counter.zeroize();
+        self.pin.zeroize();
+        zeroize_json_map(&mut self.extra);
+    }
+}
+
+impl Drop for OtpInfo {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OtpInfo {}
 
 impl fmt::Debug for OtpInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -442,7 +535,7 @@ impl fmt::Debug for OtpInfo {
 }
 
 /// Group definition inside DB v3.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultGroup {
     pub uuid: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -450,3 +543,30 @@ pub struct VaultGroup {
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+
+impl fmt::Debug for VaultGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extra_keys: Vec<&str> = self.extra.keys().map(String::as_str).collect();
+        f.debug_struct("VaultGroup")
+            .field("uuid", &self.uuid)
+            .field("name", &self.name)
+            .field("extra_keys", &extra_keys)
+            .finish()
+    }
+}
+
+impl Zeroize for VaultGroup {
+    fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        self.name.zeroize();
+        zeroize_json_map(&mut self.extra);
+    }
+}
+
+impl Drop for VaultGroup {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for VaultGroup {}

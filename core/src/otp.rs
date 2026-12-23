@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::OnceLock;
 
 use data_encoding::{Encoding, Specification, BASE32_NOPAD};
@@ -15,6 +16,9 @@ pub const DEFAULT_TOTP_PERIOD: u64 = 30;
 
 /// Fixed Steam Guard token length in characters.
 pub const STEAM_DIGITS: u32 = 5;
+
+/// Maximum raw string length permitted when decoding a Base32 OTP secret.
+pub const MAX_BASE32_SECRET_LEN: usize = 4_096;
 
 const STEAM_ALPHABET: &[u8; 26] = b"23456789BCDFGHJKMNPQRTVWXY";
 
@@ -48,28 +52,87 @@ impl OtpAlgorithm {
             "SHA1" | "SHA-1" => Ok(Self::Sha1),
             "SHA256" | "SHA-256" => Ok(Self::Sha256),
             "SHA512" | "SHA-512" => Ok(Self::Sha512),
-            other => Err(CoreError::UnsupportedAlgorithm(other.to_owned())),
+            _ => Err(CoreError::UnsupportedAlgorithm(
+                "unsupported hash algorithm (expected SHA1, SHA256, or SHA512)".to_owned(),
+            )),
         }
     }
 }
 
 /// Generated TOTP code along with its period and remaining validity seconds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` to remain
+/// compatible with value moves in existing desktop consumers; wrap in [`Zeroizing`] or use
+/// [`crate::EntryOtpSnapshot`] for automatic drop-time wiping.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotpCode {
     pub code: String,
     pub period: u64,
     pub remaining_seconds: u64,
 }
 
+impl Zeroize for TotpCode {
+    fn zeroize(&mut self) {
+        self.code.zeroize();
+        self.period.zeroize();
+        self.remaining_seconds.zeroize();
+    }
+}
+
+impl fmt::Debug for TotpCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpCode")
+            .field("code", &"[REDACTED]")
+            .field("period", &self.period)
+            .field("remaining_seconds", &self.remaining_seconds)
+            .finish()
+    }
+}
+
 /// Unified OTP calculation output for a [`VaultEntry`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` to remain
+/// compatible with value moves in existing desktop consumers; wrap in [`Zeroizing`] or use
+/// [`crate::EntryOtpSnapshot`] for automatic drop-time wiping.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OtpOutput {
     Totp(TotpCode),
     Hotp { code: String, counter: u64 },
 }
 
+impl Zeroize for OtpOutput {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Totp(totp) => totp.zeroize(),
+            Self::Hotp { code, counter } => {
+                code.zeroize();
+                counter.zeroize();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for OtpOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Totp(totp) => f.debug_tuple("Totp").field(totp).finish(),
+            Self::Hotp { counter, .. } => f
+                .debug_struct("Hotp")
+                .field("code", &"[REDACTED]")
+                .field("counter", counter)
+                .finish(),
+        }
+    }
+}
+
 /// Cleans whitespace/hyphens/trailing padding/casing and decodes a Base32 OTP secret into zeroizing bytes.
 pub fn decode_base32_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if secret.len() > MAX_BASE32_SECRET_LEN {
+        return Err(CoreError::InvalidBase32Secret(
+            "base32 secret exceeds maximum allowed length".to_owned(),
+        ));
+    }
+
     let mut normalized = Zeroizing::new(String::with_capacity(secret.len()));
     for ch in secret.chars() {
         if !ch.is_whitespace() && ch != '-' {
@@ -87,7 +150,12 @@ pub fn decode_base32_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>> {
 
     let decoded = lenient_base32_encoding()
         .decode(normalized.as_bytes())
-        .map_err(|e| CoreError::InvalidBase32Secret(e.to_string()))?;
+        .map_err(|e| {
+            CoreError::InvalidBase32Secret(format!(
+                "invalid base32 encoding ({:?} at byte {})",
+                e.kind, e.position
+            ))
+        })?;
 
     if decoded.is_empty() {
         return Err(CoreError::InvalidBase32Secret(

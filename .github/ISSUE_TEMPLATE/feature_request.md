@@ -7,8 +7,8 @@ labels: enhancement
 
 > **Security & Privacy Reminder / 安全与隐私提醒**
 > - **NEVER** paste real `otpauth://` URIs, 2FA secrets, pairing QR strings, vault backups, or personal email addresses.
-> - To report a security vulnerability instead of a feature request, follow [SECURITY.md](./SECURITY.md) and use GitHub Security Advisories.
-> - 请勿在需求描述中贴入真实 `otpauth://` 链接、2FA 密钥、备份文件或个人邮箱；安全漏洞请遵循 [SECURITY.md](./SECURITY.md) 私密上报。
+> - To report a security vulnerability instead of a feature request, follow [SECURITY.md](https://github.com/Antelope-E/FolioKey/security/policy) and use GitHub Security Advisories.
+> - 请勿在需求描述中贴入真实 `otpauth://` 链接、2FA 密钥、备份文件或个人邮箱；安全漏洞请遵循 [SECURITY.md](https://github.com/Antelope-E/FolioKey/security/policy) 私密上报。
 
 ## Summary / 需求概述
 

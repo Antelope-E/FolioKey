@@ -1,4 +1,5 @@
-export const APP_VERSION = "0.4.0";
+import { version as PACKAGE_VERSION } from "../package.json";
+export const APP_VERSION: string = PACKAGE_VERSION;
 export const REPO_URL = "https://github.com/Antelope-E/FolioKey";
 
 export type VaultLifecycleStatus = "uninitialized" | "locked" | "unlocked";
@@ -100,7 +101,6 @@ export interface VaultEntry {
 }
 
 export interface CopyOtpResultDto {
-  code: string;
   clear_after_secs: number;
 }
 
@@ -143,6 +143,8 @@ export interface AppSettings {
   next_otp_threshold_secs: number;
   clipboard_clear_secs: number;
   minimize_to_tray_after_copy: boolean;
+  prevent_screen_capture: boolean;
+  lock_on_system_lock: boolean;
   launch_at_startup: boolean;
   silent_start: boolean;
   theme_mode: ThemeMode;
@@ -175,6 +177,12 @@ export interface UpdateCheckResultDto {
   asset_sha256: string | null;
   notes_plain: string;
   checked_at_ms: number;
+}
+
+export interface PublicBootstrapPrefsDto {
+  theme_mode: ThemeMode;
+  auto_check_updates: boolean;
+  last_update_check_ms: number;
 }
 
 export interface CrashLogStatusDto {

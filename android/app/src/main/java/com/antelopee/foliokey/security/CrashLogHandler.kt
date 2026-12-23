@@ -19,9 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CrashLogHandler {
 
     private const val LOG_FILE_NAME = "crash.log"
+    private const val LOG_TMP_FILE_NAME = "crash.log.tmp"
     private const val MAX_LOG_BYTES = 64 * 1024
     private const val MAX_CAUSE_DEPTH = 4
     private const val MAX_FRAMES_PER_THROWABLE = 40
+    private const val MAX_THREAD_NAME_LEN = 48
 
     private val installed = AtomicBoolean(false)
     private val fileLock = Any()
@@ -65,7 +67,12 @@ object CrashLogHandler {
 
     fun clearLog(context: Context): Boolean = runCatching {
         synchronized(fileLock) {
-            val file = File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            val dir = context.applicationContext.filesDir
+            val tmpFile = File(dir, LOG_TMP_FILE_NAME)
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+            val file = File(dir, LOG_FILE_NAME)
             if (!file.exists()) true else file.delete()
         }
     }.getOrDefault(false)
@@ -118,7 +125,7 @@ object CrashLogHandler {
             .append(" | API ")
             .append(Build.VERSION.SDK_INT)
             .append(" | thread=")
-            .append(thread.name)
+            .append(sanitizeThreadName(thread.name))
             .append(" ===\n")
 
         val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
@@ -179,15 +186,42 @@ object CrashLogHandler {
                 } else {
                     ByteArray(0)
                 }
-                FileOutputStream(file, false).use { out ->
-                    if (tail.isNotEmpty()) {
-                        out.write(tail)
+                val tmpFile = File(filesDir, LOG_TMP_FILE_NAME)
+                try {
+                    FileOutputStream(tmpFile, false).use { out ->
+                        if (tail.isNotEmpty()) {
+                            out.write(tail)
+                        }
+                        out.write(entry)
+                        out.flush()
+                        runCatching { out.fd.sync() }
                     }
-                    out.write(entry)
-                    out.flush()
+                    if (!tmpFile.renameTo(file)) {
+                        if (file.exists()) {
+                            file.delete()
+                        }
+                        if (!tmpFile.renameTo(file)) {
+                            tmpFile.delete()
+                        }
+                    }
+                } finally {
+                    if (tmpFile.exists()) {
+                        tmpFile.delete()
+                    }
                 }
             }
         }
+    }
+
+    private fun sanitizeThreadName(raw: String?): String {
+        if (raw.isNullOrEmpty()) return "unknown"
+        val limit = minOf(raw.length, MAX_THREAD_NAME_LEN)
+        val out = StringBuilder(limit)
+        for (i in 0 until limit) {
+            val ch = raw[i]
+            out.append(if (ch.code in 0x20..0x7E) ch else '_')
+        }
+        return out.toString().ifEmpty { "unknown" }
     }
 
     private fun readTailBounded(file: File, maxBytes: Int): ByteArray {

@@ -76,9 +76,7 @@ fn percent_decode_segment(seg: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            return None;
-        };
+        let &b = bytes.get(i)?;
         if b == b'%' {
             let hi = decode_hex_nibble(*bytes.get(i.saturating_add(1))?)?;
             let lo = decode_hex_nibble(*bytes.get(i.saturating_add(2))?)?;
@@ -450,11 +448,13 @@ fn fetch_latest_release_json() -> AppResult<Vec<u8>> {
         .is_err()
         {
             let tls_12: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-            let _ = WinHttpSetOption(
+            if let Err(err) = WinHttpSetOption(
                 Some(session.0.cast_const()),
                 WINHTTP_OPTION_SECURE_PROTOCOLS,
                 Some(&tls_12.to_ne_bytes()),
-            );
+            ) {
+                return Err(map_winhttp_error("配置安全传输协议失败", err.code().0 as u32));
+            }
         }
     }
 

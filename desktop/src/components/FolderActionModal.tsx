@@ -85,8 +85,9 @@ export function FolderActionModal({
           <h3 className="text-sm font-semibold text-ink">{title}</h3>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="p-1 rounded-md text-inkSub hover:text-ink hover:bg-line/[0.06] transition-colors"
+            className="p-1 rounded-md text-inkSub hover:text-ink hover:bg-line/[0.06] disabled:opacity-45 transition-colors"
             aria-label="关闭确认弹窗"
           >
             <X className="h-4 w-4" />
@@ -112,7 +113,10 @@ export function FolderActionModal({
 
           {dialog.kind === "delete" && (
             <div className="rounded-lg border border-warn/35 bg-warn/10 p-3 text-warn leading-relaxed">
-              确认删除分组 <strong className="font-semibold">{dialog.prefix}</strong>{" "}
+              确认删除分组{" "}
+              <strong className="font-semibold break-all">
+                {dialog.prefix}
+              </strong>{" "}
               及其所有子目录标签？
               <br />
               <span className="text-[11px] opacity-85">
@@ -123,7 +127,11 @@ export function FolderActionModal({
 
           {dialog.kind === "delete-entry" && (
             <div className="rounded-lg border border-danger/35 bg-danger/10 p-3 text-danger leading-relaxed">
-              确认永久删除条目 <strong className="font-semibold">{dialog.label}</strong>？
+              确认永久删除条目{" "}
+              <strong className="font-semibold break-all">
+                {dialog.label}
+              </strong>
+              ？
               <br />
               <span className="text-[11px] opacity-85">
                 删除前会自动在本地保留一份备份。
@@ -140,8 +148,9 @@ export function FolderActionModal({
           <div className="pt-1 flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={onClose}
-              className="rounded-lg border border-hairline bg-card hover:bg-cardHover px-3.5 py-1.5 text-inkSub hover:text-ink transition-colors"
+              className="rounded-lg border border-hairline bg-card hover:bg-cardHover disabled:opacity-50 px-3.5 py-1.5 text-inkSub hover:text-ink transition-colors"
             >
               取消
             </button>

@@ -94,6 +94,10 @@ const zhCollator: Intl.Collator | null = (() => {
 
 const charInitialCache = new Map<string, string>();
 
+export function clearPinyinCache(): void {
+  charInitialCache.clear();
+}
+
 function isCjk(ch: string): boolean {
   const code = ch.codePointAt(0) ?? 0;
   return code >= 0x4e00 && code <= 0x9fff;

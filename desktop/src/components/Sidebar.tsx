@@ -43,7 +43,6 @@ import {
   type SyncStatusDto,
 } from "../types";
 import { getMonogramAvatar } from "../utils/avatar";
-import { countUniqueEntriesInNode } from "../utils/otpFormat";
 import { BrandLogo } from "./ui/BrandLogo";
 
 interface SidebarProps {
@@ -76,9 +75,27 @@ interface ContextMenuState {
 }
 
 interface CollapsedFlyoutState {
-  node: FolderNode;
+  rootPath: string;
   top: number;
   left: number;
+}
+
+function buildFolderCountMap(roots: FolderNode[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  const walk = (node: FolderNode): Set<string> => {
+    const seen = new Set<string>(node.entry_uuids);
+    for (const child of node.children) {
+      for (const id of walk(child)) {
+        seen.add(id);
+      }
+    }
+    counts.set(node.full_path, seen.size);
+    return seen;
+  };
+  for (const root of roots) {
+    walk(root);
+  }
+  return counts;
 }
 
 const sameParentCollisionDetection: CollisionDetection = (args) => {
@@ -146,6 +163,7 @@ interface SortableFolderBranchProps {
   branchVisible?: boolean;
   expanded: Record<string, boolean>;
   activeFilter: ActiveFilter;
+  folderCountMap: Map<string, number>;
   onToggleExpand: (path: string, e: React.MouseEvent) => void;
   onSelectFolder: (fullPath: string) => void;
   onOpenContextMenu: (e: React.MouseEvent, fullPath: string) => void;
@@ -161,6 +179,7 @@ interface SortableFolderItemProps {
   branchVisible: boolean;
   expanded: Record<string, boolean>;
   activeFilter: ActiveFilter;
+  folderCountMap: Map<string, number>;
   onToggleExpand: (path: string, e: React.MouseEvent) => void;
   onSelectFolder: (fullPath: string) => void;
   onOpenContextMenu: (e: React.MouseEvent, fullPath: string) => void;
@@ -176,6 +195,7 @@ function SortableFolderItem({
   branchVisible,
   expanded,
   activeFilter,
+  folderCountMap,
   onToggleExpand,
   onSelectFolder,
   onOpenContextMenu,
@@ -200,7 +220,7 @@ function SortableFolderItem({
   const isExpanded = expanded[node.full_path] ?? true;
   const isActive =
     activeFilter.kind === "folder" && activeFilter.path === node.full_path;
-  const uniqueCount = countUniqueEntriesInNode(node);
+  const uniqueCount = folderCountMap.get(node.full_path) ?? 0;
 
   const rowStyle: React.CSSProperties = {
     transform: CSS.Translate.toString(transform),
@@ -251,7 +271,9 @@ function SortableFolderItem({
           <Folder className="h-3.5 w-3.5 shrink-0 text-inkMuted" />
         )}
 
-        <span className="flex-1 min-w-0 truncate">{node.name}</span>
+        <span className="flex-1 min-w-0 truncate" title={node.name}>
+          {node.name}
+        </span>
 
         <span className="h-4 leading-none inline-flex items-center text-[10px] tabular-nums rounded bg-line/[0.06] px-1.5 text-inkMuted shrink-0 group-hover:opacity-0 transition-opacity duration-100">
           {uniqueCount}
@@ -300,6 +322,7 @@ function SortableFolderItem({
               branchVisible={branchVisible && isExpanded}
               expanded={expanded}
               activeFilter={activeFilter}
+              folderCountMap={folderCountMap}
               onToggleExpand={onToggleExpand}
               onSelectFolder={onSelectFolder}
               onOpenContextMenu={onOpenContextMenu}
@@ -321,6 +344,7 @@ function SortableFolderBranch({
   branchVisible = true,
   expanded,
   activeFilter,
+  folderCountMap,
   onToggleExpand,
   onSelectFolder,
   onOpenContextMenu,
@@ -346,6 +370,7 @@ function SortableFolderBranch({
             branchVisible={branchVisible}
             expanded={expanded}
             activeFilter={activeFilter}
+            folderCountMap={folderCountMap}
             onToggleExpand={onToggleExpand}
             onSelectFolder={onSelectFolder}
             onOpenContextMenu={onOpenContextMenu}
@@ -515,17 +540,30 @@ export function Sidebar({
     clearFlyoutTimer();
     const rect = e.currentTarget.getBoundingClientRect();
     setFlyout({
-      node: root,
+      rootPath: root.full_path,
       top: Math.max(8, Math.min(rect.top, window.innerHeight - 280)),
       left: Math.min(rect.right + 6, window.innerWidth - 232),
     });
   }
 
+  const folderCountMap = useMemo(
+    () => buildFolderCountMap(folderTree.roots),
+    [folderTree.roots]
+  );
+
+  const flyoutNode = useMemo(
+    () =>
+      flyout
+        ? folderTree.roots.find((r) => r.full_path === flyout.rootPath) ?? null
+        : null,
+    [flyout, folderTree.roots]
+  );
+
   function renderFlyoutNodes(nodes: FolderNode[], depth: number) {
     return nodes.map((child) => {
       const childActive =
         activeFilter.kind === "folder" && activeFilter.path === child.full_path;
-      const count = countUniqueEntriesInNode(child);
+      const count = folderCountMap.get(child.full_path) ?? 0;
       return (
         <div key={child.full_path}>
           <button
@@ -542,7 +580,9 @@ export function Sidebar({
             }`}
           >
             <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" />
-            <span className="flex-1 min-w-0 truncate">{child.name}</span>
+            <span className="flex-1 min-w-0 truncate" title={child.name}>
+              {child.name}
+            </span>
             <span className="text-[10px] tabular-nums text-inkMuted shrink-0">
               {count}
             </span>
@@ -747,7 +787,7 @@ export function Sidebar({
                 activeFilter.kind === "folder" &&
                 (activeFilter.path === root.full_path ||
                   activeFilter.path.startsWith(`${root.full_path}/`));
-              const count = countUniqueEntriesInNode(root);
+              const count = folderCountMap.get(root.full_path) ?? 0;
               const badge = getMonogramAvatar(root.name, root.name);
               const hasChildren = root.children.length > 0;
 
@@ -827,6 +867,7 @@ export function Sidebar({
                   depth={0}
                   expanded={expanded}
                   activeFilter={activeFilter}
+                  folderCountMap={folderCountMap}
                   onToggleExpand={toggleExpand}
                   onSelectFolder={handleSelectFolder}
                   onOpenContextMenu={openFolderContextMenu}
@@ -843,7 +884,7 @@ export function Sidebar({
                         {draggingNode.name}
                       </span>
                       <span className="ml-auto h-4 leading-none inline-flex items-center text-[10px] tabular-nums rounded bg-line/[0.08] px-1.5 text-inkSub shrink-0">
-                        {countUniqueEntriesInNode(draggingNode)}
+                        {folderCountMap.get(draggingNode.full_path) ?? 0}
                       </span>
                     </div>
                   ) : null}
@@ -947,7 +988,7 @@ export function Sidebar({
       </div>
 
       {/* Fixed-position collapsed child folder flyout (immune to overflow clipping) */}
-      {collapsed && flyout && flyout.node.children.length > 0 && (
+      {collapsed && flyout && flyoutNode && flyoutNode.children.length > 0 && (
         <div
           style={{ left: flyout.left, top: flyout.top }}
           onMouseEnter={clearFlyoutTimer}
@@ -957,18 +998,20 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => {
-              const target = flyout.node.full_path;
+              const target = flyoutNode.full_path;
               setFlyout(null);
               onSelectFilter({ kind: "folder", path: target });
             }}
             className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs font-semibold text-ink hover:bg-line/[0.06] border-b border-line/10 mb-1"
           >
-            <span className="truncate">{flyout.node.name}</span>
+            <span className="truncate" title={flyoutNode.name}>
+              {flyoutNode.name}
+            </span>
             <span className="text-[10px] tabular-nums text-inkMuted shrink-0">
-              {countUniqueEntriesInNode(flyout.node)}
+              {folderCountMap.get(flyoutNode.full_path) ?? 0}
             </span>
           </button>
-          {renderFlyoutNodes(flyout.node.children, 0)}
+          {renderFlyoutNodes(flyoutNode.children, 0)}
         </div>
       )}
 

@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use foliokey_core::{
-    decrypt_aegis_vault, decrypt_sync_meta, encrypt_sync_meta, parse_group_path, SyncMeta, VaultDb,
+    decrypt_encrypted_aegis_vault_with_key, decrypt_sync_meta, encrypt_sync_meta,
+    normalize_group_path_lossless, sync_meta_cipher_version, MasterKey, ScryptPolicy, SyncMeta,
+    VaultDb, VaultKeyMaterial, MAX_SYNC_META_BYTES, MAX_VAULT_JSON_BYTES,
+    SYNC_META_CIPHER_VERSION_V2,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::dpapi;
 use crate::error::{AppError, AppResult};
@@ -22,6 +26,49 @@ pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const MAX_VAULT_BACKUPS: usize = 30;
 
 const RENAME_BACKOFF_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(60);
+
+pub(crate) enum BoundedReadError {
+    NotFound,
+    NotAFile,
+    TooLarge,
+    Io(std::io::Error),
+}
+
+/// Reads up to `max_bytes` from a regular file without pre-trusting metadata alone.
+pub(crate) fn read_file_bounded_io(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(BoundedReadError::NotFound),
+        Err(err) => return Err(BoundedReadError::Io(err)),
+    };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotAFile);
+    }
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> AppResult<Vec<u8>> {
+    match read_file_bounded_io(path, max_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(BoundedReadError::NotFound) => Err(AppError::Io("目标文件不存在".to_owned())),
+        Err(BoundedReadError::NotAFile) => Err(AppError::InvalidInput("目标路径不是有效文件".to_owned())),
+        Err(BoundedReadError::TooLarge) => Err(AppError::InvalidInput("文件体积超过安全上限，已拒绝读取".to_owned())),
+        Err(BoundedReadError::Io(err)) => Err(err.into()),
+    }
+}
 
 fn default_device_id() -> String {
     format!("win-{}", Uuid::new_v4())
@@ -63,6 +110,10 @@ fn default_clipboard_clear_secs() -> u64 {
     15
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_theme_mode() -> String {
     "system".to_owned()
 }
@@ -84,11 +135,7 @@ pub fn sanitize_sync_device_name(raw: &str) -> String {
 }
 
 fn default_sync_device_name() -> String {
-    #[cfg(windows)]
-    let raw = std::env::var("COMPUTERNAME").unwrap_or_default();
-    #[cfg(not(windows))]
-    let raw = std::env::var("HOSTNAME").unwrap_or_default();
-    sanitize_sync_device_name(&raw)
+    "FolioKey Desktop".to_owned()
 }
 
 pub fn validate_sync_port(port: u16) -> AppResult<u16> {
@@ -163,9 +210,9 @@ pub fn clamp_clipboard_clear_secs(secs: u64) -> u64 {
     }
 }
 
-/// Normalizes a slash-separated folder path using core segment trimming; returns `""` for root.
+/// Normalizes a slash-separated folder path using core lossless segment trimming; returns `""` for root.
 pub fn normalize_folder_path(raw: &str) -> String {
-    parse_group_path(raw).join("/")
+    normalize_group_path_lossless(raw)
 }
 
 /// Normalizes bucket keys and child paths in `folder_order`, deduplicates items in order,
@@ -244,6 +291,10 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub last_update_check_ms: u64,
+    #[serde(default = "default_true")]
+    pub prevent_screen_capture: bool,
+    #[serde(default = "default_true")]
+    pub lock_on_system_lock: bool,
     #[serde(default)]
     pub entry_order: Vec<String>,
     #[serde(default)]
@@ -275,6 +326,8 @@ impl Default for AppSettings {
             sync_auto_start: false,
             auto_check_updates: false,
             last_update_check_ms: 0,
+            prevent_screen_capture: true,
+            lock_on_system_lock: true,
             entry_order: Vec::new(),
             folder_order: BTreeMap::new(),
         }
@@ -355,12 +408,10 @@ pub fn vault_exists(data_dir: &Path) -> bool {
     vault_file_path(data_dir).is_file()
 }
 
-/// Atomically writes `data` to `target` using a same-directory temporary file, `sync_all`,
-/// and exponential-backoff `fs::rename` retries (never deleting `target` beforehand).
-pub fn atomic_write(target: &Path, data: &[u8]) -> AppResult<()> {
-    let parent = target.parent().ok_or_else(|| {
-        AppError::Io("target path has no parent directory for atomic write".to_owned())
-    })?;
+fn create_staged_tmp_file(target: &Path, data: &[u8]) -> AppResult<PathBuf> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::Io("目标路径无效，无法保存文件".to_owned()))?;
     fs::create_dir_all(parent)?;
 
     let file_name = target
@@ -369,42 +420,205 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> AppResult<()> {
         .unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
-    let write_result = (|| -> AppResult<()> {
-        let mut file = File::create(&tmp_path)?;
+    let write_res = (|| -> AppResult<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(tmp_path)
+}
 
-        let mut last_err: Option<std::io::Error> = None;
-        for (idx, delay_ms) in RENAME_BACKOFF_MS.iter().enumerate() {
-            match fs::rename(&tmp_path, target) {
-                Ok(()) => return Ok(()),
+fn rename_with_backoff(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    for &delay_ms in &RENAME_BACKOFF_MS {
+        thread::sleep(Duration::from_millis(delay_ms));
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Atomically writes `data` to `target` using a same-directory temporary file, `sync_all`,
+/// and exponential-backoff `fs::rename` retries (never deleting `target` beforehand).
+pub fn atomic_write(target: &Path, data: &[u8]) -> AppResult<()> {
+    let tmp_path = create_staged_tmp_file(target, data)?;
+    if let Err(err) = rename_with_backoff(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        eprintln!(
+            "FolioKey warning: atomic rename failed after retries: {}",
+            crate::sanitize_crash_text(&err.to_string())
+        );
+        return Err(AppError::Io(
+            "文件保存失败（可能正被安全软件占用，请稍后重试）".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Commits updated `vault.aegis.json` and/or `sync_meta.enc` together using staged `.tmp`
+/// files and a same-directory hardlink/copy rollback snapshot so a second-step failure rolls
+/// back `vault.aegis.json` cleanly instead of leaving split state.
+pub fn commit_vault_and_meta_atomically(
+    data_dir: &Path,
+    vault_bytes: Option<&[u8]>,
+    meta_bytes: Option<&[u8]>,
+    rotate_backup: bool,
+) -> AppResult<()> {
+    if let Some(mb) = meta_bytes {
+        if mb.len() > MAX_SYNC_META_BYTES {
+            return Err(AppError::Io("同步元数据体积超过安全上限，已取消写入".to_owned()));
+        }
+    }
+    if rotate_backup && vault_bytes.is_some() {
+        backup_existing_vault(data_dir)?;
+    }
+
+    match (vault_bytes, meta_bytes) {
+        (None, None) => Ok(()),
+        (Some(vb), None) => atomic_write(&vault_file_path(data_dir), vb),
+        (None, Some(mb)) => atomic_write(&sync_meta_file_path(data_dir), mb),
+        (Some(vb), Some(mb)) => {
+            fs::create_dir_all(data_dir)?;
+            let vault_path = vault_file_path(data_dir);
+            let meta_path = sync_meta_file_path(data_dir);
+
+            let vault_tmp = create_staged_tmp_file(&vault_path, vb)?;
+            let meta_tmp = match create_staged_tmp_file(&meta_path, mb) {
+                Ok(p) => p,
                 Err(err) => {
-                    last_err = Some(err);
-                    if idx + 1 < RENAME_BACKOFF_MS.len() {
-                        thread::sleep(Duration::from_millis(*delay_ms));
+                    let _ = fs::remove_file(&vault_tmp);
+                    return Err(err);
+                }
+            };
+
+            let had_prev_vault = vault_path.is_file();
+            let rollback_path = data_dir.join(format!(".vault.rollback.{}", Uuid::new_v4()));
+            if had_prev_vault {
+                if let Err(link_err) = fs::hard_link(&vault_path, &rollback_path) {
+                    if let Err(copy_err) = fs::copy(&vault_path, &rollback_path) {
+                        let _ = fs::remove_file(&vault_tmp);
+                        let _ = fs::remove_file(&meta_tmp);
+                        let _ = fs::remove_file(&rollback_path);
+                        eprintln!(
+                            "FolioKey warning: failed to create vault rollback snapshot ({}; {})",
+                            crate::sanitize_crash_text(&link_err.to_string()),
+                            crate::sanitize_crash_text(&copy_err.to_string())
+                        );
+                        return Err(AppError::Io(
+                            "无法创建写入前安全快照，已取消保存".to_owned(),
+                        ));
                     }
                 }
             }
-        }
 
-        // One final attempt after the last backoff interval.
-        match fs::rename(&tmp_path, target) {
-            Ok(()) => Ok(()),
-            Err(err) => Err(AppError::Io(format!(
-                "atomic rename failed after retries ({err}); previous error: {}",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "none".to_owned())
-            ))),
-        }
-    })();
+            if let Err(err) = rename_with_backoff(&vault_tmp, &vault_path) {
+                let _ = fs::remove_file(&vault_tmp);
+                let _ = fs::remove_file(&meta_tmp);
+                if had_prev_vault {
+                    let _ = fs::remove_file(&rollback_path);
+                }
+                eprintln!(
+                    "FolioKey warning: vault rename failed during atomic commit: {}",
+                    crate::sanitize_crash_text(&err.to_string())
+                );
+                return Err(AppError::Io(
+                    "保存保险库失败（可能正被安全软件占用，请稍后重试）".to_owned(),
+                ));
+            }
 
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+            if let Err(meta_err) = rename_with_backoff(&meta_tmp, &meta_path) {
+                let _ = fs::remove_file(&meta_tmp);
+                eprintln!(
+                    "FolioKey warning: sync_meta rename failed during atomic commit: {}",
+                    crate::sanitize_crash_text(&meta_err.to_string())
+                );
+                if had_prev_vault {
+                    if let Err(rb_err) = rename_with_backoff(&rollback_path, &vault_path) {
+                        eprintln!(
+                            "FolioKey error: vault rollback failed after sync_meta error: {}",
+                            crate::sanitize_crash_text(&rb_err.to_string())
+                        );
+                        return Err(AppError::Io(
+                            "同步元数据保存失败且主库自动回滚失败，请立即检查备份目录".to_owned(),
+                        ));
+                    }
+                } else if let Err(rm_err) = fs::remove_file(&vault_path) {
+                    eprintln!(
+                        "FolioKey error: failed to remove new vault after sync_meta error: {}",
+                        crate::sanitize_crash_text(&rm_err.to_string())
+                    );
+                    return Err(AppError::Io(
+                        "同步元数据保存失败且清理新主库失败，请检查数据目录".to_owned(),
+                    ));
+                }
+                return Err(AppError::Io(
+                    "同步元数据保存失败，已回滚本次修改".to_owned(),
+                ));
+            }
+
+            if had_prev_vault {
+                if let Err(rm_err) = fs::remove_file(&rollback_path) {
+                    eprintln!(
+                        "FolioKey warning: failed to remove rollback snapshot: {}",
+                        crate::sanitize_crash_text(&rm_err.to_string())
+                    );
+                }
+            }
+            Ok(())
+        }
     }
+}
 
-    write_result
+fn sweep_dir_stale_tmp_files(dir: &Path, max_age: Duration) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_managed_tmp =
+            name.starts_with('.') && (name.ends_with(".tmp") || name.starts_with(".vault.rollback."));
+        if !is_managed_tmp {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Cleans up orphaned temporary/rollback files older than 60 seconds left behind by crashes.
+pub fn sweep_stale_tmp_files(data_dir: &Path) {
+    sweep_dir_stale_tmp_files(data_dir, STALE_TMP_MAX_AGE);
+    sweep_dir_stale_tmp_files(&backups_dir_path(data_dir), STALE_TMP_MAX_AGE);
 }
 
 fn backup_corrupt_settings(path: &Path) {
@@ -414,8 +628,8 @@ fn backup_corrupt_settings(path: &Path) {
     }
     if let Err(err) = fs::rename(path, &corrupt_path) {
         eprintln!(
-            "FolioKey warning: failed to move corrupt settings.json to {}: {err}",
-            corrupt_path.display()
+            "FolioKey warning: failed to move corrupt settings.json: {}",
+            crate::sanitize_crash_text(&err.to_string())
         );
         let _ = fs::remove_file(path);
     }
@@ -423,32 +637,36 @@ fn backup_corrupt_settings(path: &Path) {
 
 /// Loads `settings.json` or initializes defaults on first launch.
 ///
-/// If `settings.json` cannot be read or contains invalid JSON, it is renamed to
-/// `settings.json.corrupt` and reset to [`AppSettings::default()`].
+/// - If `settings.json` is absent (`NotFound`), initializes and saves defaults.
+/// - Transient filesystem I/O errors are returned directly without overwriting `settings.json`
+///   (preserving `device_id` and user preferences).
+/// - Only invalid JSON triggers backup to `settings.json.corrupt` and reset to defaults.
 pub fn load_or_init_settings(data_dir: &Path) -> AppResult<AppSettings> {
     fs::create_dir_all(data_dir)?;
     let path = settings_file_path(data_dir);
-    if !path.is_file() {
-        let settings = AppSettings::default();
-        save_settings(data_dir, &settings)?;
-        return Ok(settings);
-    }
-
     let raw = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("FolioKey warning: failed to read settings.json ({err}); resetting defaults");
-            backup_corrupt_settings(&path);
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             let settings = AppSettings::default();
             save_settings(data_dir, &settings)?;
             return Ok(settings);
+        }
+        Err(err) => {
+            eprintln!(
+                "FolioKey warning: failed to read settings.json ({}); preserving existing file",
+                crate::sanitize_crash_text(&err.to_string())
+            );
+            return Err(err.into());
         }
     };
 
     let mut settings: AppSettings = match serde_json::from_slice(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!("FolioKey warning: corrupted settings.json ({err}); resetting defaults");
+            eprintln!(
+                "FolioKey warning: corrupted settings.json ({}); resetting defaults",
+                crate::sanitize_crash_text(&err.to_string())
+            );
             backup_corrupt_settings(&path);
             let settings = AppSettings::default();
             save_settings(data_dir, &settings)?;
@@ -468,8 +686,35 @@ pub fn save_settings(data_dir: &Path, settings: &AppSettings) -> AppResult<()> {
     atomic_write(&settings_file_path(data_dir), &bytes)
 }
 
+fn is_ascii_digits_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strictly matches only FolioKey-managed snapshot filenames:
+/// `backup_YYYYMMDD_HHMMSS[_fff][_NN].aegis.json`.
 fn is_backup_filename(name: &str) -> bool {
-    name.starts_with("backup_") && name.ends_with(".aegis.json")
+    let Some(core) = name
+        .strip_prefix("backup_")
+        .and_then(|s| s.strip_suffix(".aegis.json"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = core.split('_').collect();
+    match parts.as_slice() {
+        [date, time] => is_ascii_digits_len(date, 8) && is_ascii_digits_len(time, 6),
+        [date, time, ms] => {
+            is_ascii_digits_len(date, 8)
+                && is_ascii_digits_len(time, 6)
+                && is_ascii_digits_len(ms, 3)
+        }
+        [date, time, ms, seq] => {
+            is_ascii_digits_len(date, 8)
+                && is_ascii_digits_len(time, 6)
+                && is_ascii_digits_len(ms, 3)
+                && is_ascii_digits_len(seq, 2)
+        }
+        _ => false,
+    }
 }
 
 fn list_sorted_backup_paths(backups_dir: &Path) -> AppResult<Vec<PathBuf>> {
@@ -540,39 +785,177 @@ pub fn count_backups(data_dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Reads and decrypts `vault.aegis.json` from `app_data_dir`.
-pub fn load_vault_db(data_dir: &Path, password: &str) -> AppResult<VaultDb> {
+/// Reads and decrypts the local encrypted `vault.aegis.json` using [`ScryptPolicy::LocalVault`].
+/// Rejects plaintext vaults and oversized files.
+pub fn load_encrypted_vault_with_key(
+    data_dir: &Path,
+    password: &str,
+) -> AppResult<(VaultDb, VaultKeyMaterial)> {
     let path = vault_file_path(data_dir);
-    if !path.is_file() {
-        return Err(AppError::VaultNotInitialized);
-    }
-    let raw = fs::read(&path)?;
-    Ok(decrypt_aegis_vault(&raw, password)?)
+    let raw = match read_file_bounded_io(&path, MAX_VAULT_JSON_BYTES as u64) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(BoundedReadError::NotFound | BoundedReadError::NotAFile) => {
+            return Err(AppError::VaultNotInitialized);
+        }
+        Err(BoundedReadError::TooLarge) => {
+            return Err(AppError::InvalidInput("保险库文件体积超过安全上限".to_owned()));
+        }
+        Err(BoundedReadError::Io(err)) => return Err(err.into()),
+    };
+    Ok(decrypt_encrypted_aegis_vault_with_key(
+        &raw,
+        password,
+        ScryptPolicy::LocalVault,
+    )?)
 }
 
-/// Attempts to load and decrypt `sync_meta.enc` using the DPAPI-protected local master key.
-/// Returns `None` if the sidecar is absent or cannot be decrypted so vault unlock still succeeds.
-pub fn load_sync_meta_if_present(data_dir: &Path) -> Option<SyncMeta> {
+/// Loads and decrypts `sync_meta.enc` using `master_key` (`FKSM\x02`).
+///
+/// - If `sync_meta.enc` is absent (`NotFound`), returns `Ok(None)`.
+/// - Transient filesystem I/O errors propagate as `AppError::Io`.
+/// - If decryption with `master_key` fails and a legacy `local_meta.dpapi` exists, executes a
+///   one-time migration decrypting with the legacy DPAPI key, re-encrypting atomically to `FKSM\x02`
+///   under `master_key`, and removing `local_meta.dpapi`.
+/// - If `sync_meta.enc` is corrupted, oversized, or cannot be decrypted, returns
+///   [`AppError::SyncMetaCorrupted`] so the UI can offer explicit archival recovery.
+pub fn load_or_migrate_sync_meta(
+    data_dir: &Path,
+    master_key: &MasterKey,
+) -> AppResult<Option<SyncMeta>> {
     let meta_path = sync_meta_file_path(data_dir);
-    if !meta_path.is_file() {
-        return None;
+    let cipher = match read_file_bounded_io(&meta_path, MAX_SYNC_META_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(BoundedReadError::NotFound) => {
+            dpapi::remove_legacy_local_meta_key_if_present(data_dir);
+            return Ok(None);
+        }
+        Err(BoundedReadError::NotAFile) => {
+            return Err(AppError::SyncMetaCorrupted(
+                "同步元数据路径不是有效文件".to_owned(),
+            ));
+        }
+        Err(BoundedReadError::TooLarge) => {
+            return Err(AppError::SyncMetaCorrupted(
+                "同步元数据体积超过安全上限".to_owned(),
+            ));
+        }
+        Err(BoundedReadError::Io(err)) => return Err(err.into()),
+    };
+
+    if let Ok(decoded) = decrypt_sync_meta(&cipher, master_key) {
+        if sync_meta_cipher_version(&cipher) != Some(SYNC_META_CIPHER_VERSION_V2) {
+            write_sync_meta(data_dir, &decoded, master_key)?;
+        }
+        dpapi::remove_legacy_local_meta_key_if_present(data_dir);
+        return Ok(Some(decoded));
     }
-    let cipher = fs::read(&meta_path).ok()?;
-    let key = dpapi::load_or_create_local_meta_key(data_dir).ok()?;
-    decrypt_sync_meta(&cipher, &key).ok()
+
+    if dpapi::has_legacy_local_meta_key(data_dir) {
+        let legacy_key = match dpapi::load_legacy_local_meta_key(data_dir) {
+            Ok(key) => key,
+            Err(AppError::Io(msg)) => return Err(AppError::Io(msg)),
+            Err(_) => {
+                return Err(AppError::SyncMetaCorrupted(
+                    "旧版元数据密钥无法解密（可能因跨设备迁移或文件损坏）".to_owned(),
+                ));
+            }
+        };
+        let decoded = decrypt_sync_meta(&cipher, &legacy_key).map_err(|_| {
+            AppError::SyncMetaCorrupted("无法解密或校验本地同步元数据".to_owned())
+        })?;
+        write_sync_meta(data_dir, &decoded, master_key)?;
+        dpapi::remove_legacy_local_meta_key_if_present(data_dir);
+        return Ok(Some(decoded));
+    }
+
+    Err(AppError::SyncMetaCorrupted(
+        "无法解密或校验本地同步元数据".to_owned(),
+    ))
 }
 
-/// Backs up any existing `vault.aegis.json` and atomically writes `vault_bytes`.
-pub fn write_encrypted_vault(data_dir: &Path, vault_bytes: &[u8]) -> AppResult<()> {
-    backup_existing_vault(data_dir)?;
-    atomic_write(&vault_file_path(data_dir), vault_bytes)
+fn archive_file_with_ms_suffix(path: &Path, ts_ms: i64) -> AppResult<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut target = parent.join(format!("{name}.corrupt.{ts_ms}"));
+    if target.exists() {
+        for seq in 1u32..=99 {
+            let candidate = parent.join(format!("{name}.corrupt.{ts_ms}.{seq}"));
+            if !candidate.exists() {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    fs::rename(path, &target)?;
+    Ok(())
 }
 
-/// Encrypts and atomically writes `sync_meta.enc`.
-pub fn write_sync_meta(data_dir: &Path, meta: &SyncMeta) -> AppResult<()> {
-    let key = dpapi::load_or_create_local_meta_key(data_dir)?;
-    let encrypted = encrypt_sync_meta(meta, &key)?;
+/// Archives unreadable `sync_meta.enc` (and legacy `local_meta.dpapi` if present) with a UTC
+/// millisecond suffix prior to explicit sync metadata reconstruction.
+pub fn archive_corrupt_sync_meta_files(data_dir: &Path) -> AppResult<()> {
+    let ts_ms = Utc::now().timestamp_millis();
+    archive_file_with_ms_suffix(&sync_meta_file_path(data_dir), ts_ms)?;
+    archive_file_with_ms_suffix(&data_dir.join("local_meta.dpapi"), ts_ms)?;
+    Ok(())
+}
+
+/// Encrypts and atomically writes `sync_meta.enc` using `master_key` (`FKSM\x02`).
+pub fn write_sync_meta(
+    data_dir: &Path,
+    meta: &SyncMeta,
+    master_key: &MasterKey,
+) -> AppResult<()> {
+    let encrypted = encrypt_sync_meta(meta, master_key)?;
+    if encrypted.len() > MAX_SYNC_META_BYTES {
+        return Err(AppError::Io(
+            "同步元数据体积超过安全上限，已取消写入".to_owned(),
+        ));
+    }
     atomic_write(&sync_meta_file_path(data_dir), &encrypted)
+}
+
+/// Writes the new-password baseline snapshot FIRST, then removes previously existing managed
+/// snapshots encrypted under the old password (leaving any user-placed files untouched).
+pub fn clear_vault_backups_and_write_baseline(
+    data_dir: &Path,
+    new_vault_bytes: &[u8],
+) -> AppResult<()> {
+    let backups_dir = backups_dir_path(data_dir);
+    fs::create_dir_all(&backups_dir)?;
+    let old_backups = list_sorted_backup_paths(&backups_dir)?;
+
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let mut baseline = backups_dir.join(format!("backup_{stamp}.aegis.json"));
+    if baseline.exists() {
+        for suffix in 1..=99u32 {
+            let candidate = backups_dir.join(format!("backup_{stamp}_{suffix:02}.aegis.json"));
+            if !candidate.exists() {
+                baseline = candidate;
+                break;
+            }
+        }
+    }
+    atomic_write(&baseline, new_vault_bytes)?;
+
+    for path in old_backups {
+        if path == baseline {
+            continue;
+        }
+        if let Err(err) = fs::remove_file(&path) {
+            eprintln!(
+                "FolioKey warning: failed to remove old managed backup: {}",
+                crate::sanitize_crash_text(&err.to_string())
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -586,15 +969,34 @@ mod tests {
     fn persist_session_if_dirty(
         data_dir: &Path,
         session: &mut VaultSession,
-        password: &str,
+        key_material: &VaultKeyMaterial,
     ) -> AppResult<()> {
-        if session.is_vault_dirty() {
-            let vault_bytes = session.export_aegis_encrypted(password)?;
-            write_encrypted_vault(data_dir, &vault_bytes)?;
+        let vault_bytes = if session.is_vault_dirty() {
+            Some(foliokey_core::encrypt_aegis_vault_with_key_material(
+                session.db(),
+                key_material,
+            )?)
+        } else {
+            None
+        };
+        let meta_bytes = if session.is_meta_dirty() {
+            Some(encrypt_sync_meta(
+                session.sync_meta(),
+                key_material.master_key(),
+            )?)
+        } else {
+            None
+        };
+        commit_vault_and_meta_atomically(
+            data_dir,
+            vault_bytes.as_deref().map(Vec::as_slice),
+            meta_bytes.as_deref(),
+            vault_bytes.is_some(),
+        )?;
+        if vault_bytes.is_some() {
             session.mark_vault_saved();
         }
-        if session.is_meta_dirty() {
-            write_sync_meta(data_dir, session.sync_meta())?;
+        if meta_bytes.is_some() {
             session.mark_meta_saved();
         }
         Ok(())
@@ -658,6 +1060,9 @@ mod tests {
         assert!(!parsed.sync_auto_start);
         assert!(!parsed.auto_check_updates);
         assert_eq!(parsed.last_update_check_ms, 0);
+        assert!(parsed.prevent_screen_capture);
+        assert!(parsed.lock_on_system_lock);
+        assert_eq!(parsed.sync_device_name, "FolioKey Desktop");
         assert!(parsed.entry_order.is_empty());
         assert!(parsed.folder_order.is_empty());
 
@@ -766,25 +1171,160 @@ mod tests {
 
         let mut session = VaultSession::new_empty("test-dev");
         let pass = "TestPass!123";
-        let init_bytes = session.export_aegis_encrypted(pass)?;
-        write_encrypted_vault(&temp_dir, &init_bytes)?;
+        let key_material = foliokey_core::create_vault_key_material(pass)?;
+        let init_bytes =
+            foliokey_core::encrypt_aegis_vault_with_key_material(session.db(), &key_material)?;
+        commit_vault_and_meta_atomically(&temp_dir, Some(&init_bytes), None, true)?;
         session.mark_vault_saved();
-        write_sync_meta(&temp_dir, session.sync_meta())?;
+        write_sync_meta(&temp_dir, session.sync_meta(), key_material.master_key())?;
         session.mark_meta_saved();
         assert!(!session.is_dirty());
         assert_eq!(count_backups(&temp_dir), 0);
 
         // Mutate entry -> both vault and meta become dirty -> backup is created.
         session.upsert_entry(sample_entry(&Uuid::new_v4().to_string()), 1_700_000_000)?;
-        persist_session_if_dirty(&temp_dir, &mut session, pass)?;
+        persist_session_if_dirty(&temp_dir, &mut session, &key_material)?;
         assert!(!session.is_dirty());
         assert_eq!(count_backups(&temp_dir), 1);
 
         // Calling persist again with clean session must not create another backup.
-        persist_session_if_dirty(&temp_dir, &mut session, pass)?;
+        persist_session_if_dirty(&temp_dir, &mut session, &key_material)?;
         assert_eq!(count_backups(&temp_dir), 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_meta_migrates_legacy_dpapi_and_rejects_tampered_sidecar() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_meta_migrate_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir)?;
+
+        let legacy_key = dpapi::random_master_key_for_test();
+        let new_master = dpapi::random_master_key_for_test();
+        let meta = SyncMeta::new("win-migrate");
+        write_sync_meta(&temp_dir, &meta, &legacy_key)?;
+        let legacy_blob = dpapi::protect_bytes(legacy_key.as_bytes())?;
+        atomic_write(&temp_dir.join("local_meta.dpapi"), &legacy_blob)?;
+
+        let migrated = load_or_migrate_sync_meta(&temp_dir, &new_master)?
+            .ok_or_else(|| AppError::Io("expected migrated meta".to_owned()))?;
+        assert_eq!(migrated.device_id, "win-migrate");
+        assert!(!dpapi::has_legacy_local_meta_key(&temp_dir));
+
+        let cipher = fs::read(sync_meta_file_path(&temp_dir))?;
+        assert_eq!(
+            sync_meta_cipher_version(&cipher),
+            Some(SYNC_META_CIPHER_VERSION_V2)
+        );
+        assert!(decrypt_sync_meta(&cipher, &new_master).is_ok());
+
+        // Corrupting sync_meta.enc must fail closed with SyncMetaCorrupted instead of dropping tombstones.
+        fs::write(sync_meta_file_path(&temp_dir), b"FKSM\x02corrupted")?;
+        assert!(matches!(
+            load_or_migrate_sync_meta(&temp_dir, &new_master),
+            Err(AppError::SyncMetaCorrupted(_))
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn load_or_init_settings_preserves_file_on_transient_io_error() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_settings_io_{}", Uuid::new_v4()));
+        let settings_path = settings_file_path(&temp_dir);
+        // Creating a directory at settings.json forces a non-NotFound I/O error on fs::read.
+        fs::create_dir_all(&settings_path)?;
+
+        assert!(matches!(load_or_init_settings(&temp_dir), Err(AppError::Io(_))));
+        assert!(settings_path.is_dir());
+        assert!(!temp_dir.join("settings.json.corrupt").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_backoff_sleeps_full_schedule() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_backoff_{}", Uuid::new_v4()));
+        let target_dir = temp_dir.join("occupied");
+        let _ = fs::create_dir_all(target_dir.join("child"));
+
+        let start = std::time::Instant::now();
+        let res = atomic_write(&target_dir, b"payload");
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err());
+        // Full schedule: 10+20+40+80+160+320 = 630ms (allow minor timer slack).
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "expected >= 550ms backoff, got {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn sweep_stale_tmp_files_removes_only_old_tmp_files() -> AppResult<()> {
+        let temp_dir = std::env::temp_dir().join(format!("foliokey_sweep_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir)?;
+        let fresh_tmp = temp_dir.join(".vault.aegis.json.fresh.tmp");
+        let regular = temp_dir.join("vault.aegis.json");
+        fs::write(&fresh_tmp, b"tmp")?;
+        fs::write(&regular, b"vault")?;
+
+        // With 60s threshold, freshly created .tmp must stay intact.
+        sweep_stale_tmp_files(&temp_dir);
+        assert!(fresh_tmp.exists());
+        assert!(regular.exists());
+
+        // With zero threshold, managed .tmp/.vault.rollback.* are cleaned while regular stays.
+        let rollback = temp_dir.join(".vault.rollback.abc");
+        fs::write(&rollback, b"rb")?;
+        sweep_dir_stale_tmp_files(&temp_dir, Duration::ZERO);
+        assert!(!fresh_tmp.exists());
+        assert!(!rollback.exists());
+        assert!(regular.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_backup_filename_rejects_user_manual_files_and_writes_baseline_first() -> AppResult<()>
+    {
+        assert!(is_backup_filename("backup_20261223_120000_123.aegis.json"));
+        assert!(is_backup_filename("backup_20261223_120000_123_01.aegis.json"));
+        assert!(is_backup_filename("backup_20261223_120000.aegis.json"));
+        assert!(!is_backup_filename("backup_manual.aegis.json"));
+        assert!(!is_backup_filename("backup_2026_12_23.aegis.json"));
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_baseline_{}", Uuid::new_v4()));
+        let backups_dir = backups_dir_path(&temp_dir);
+        fs::create_dir_all(&backups_dir)?;
+        let old_managed = backups_dir.join("backup_20250101_000000_000.aegis.json");
+        let user_manual = backups_dir.join("backup_manual.aegis.json");
+        fs::write(&old_managed, b"old")?;
+        fs::write(&user_manual, b"manual")?;
+
+        clear_vault_backups_and_write_baseline(&temp_dir, b"new-baseline")?;
+        assert!(!old_managed.exists());
+        assert!(user_manual.exists());
+        let managed = list_sorted_backup_paths(&backups_dir)?;
+        assert_eq!(managed.len(), 1);
+        assert_eq!(fs::read(&managed[0])?, b"new-baseline");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn default_sync_device_name_is_generic() {
+        assert_eq!(default_sync_device_name(), "FolioKey Desktop");
     }
 }

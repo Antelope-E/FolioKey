@@ -53,9 +53,17 @@ export function TopBar({
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Escape" && searchQuery) {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) {
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
               e.stopPropagation();
-              onSearchChange("");
+              if (searchQuery) {
+                onSearchChange("");
+              } else {
+                e.currentTarget.blur();
+              }
             }
           }}
           placeholder="搜索发行商 / 账号名 / 拼音首字母 (Ctrl+F)"

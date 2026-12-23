@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 use foliokey_core::{
-    advance_hotp_counter, bootstrap_sync_meta, check_clock_skew, decrypt_aegis_vault,
-    decrypt_sync_meta, delete_entry, delete_folder_prefix, encrypt_aegis_vault, encrypt_sync_meta,
-    ensure_group_path, export_otpauth_uri, merge_sync_state, merge_vault_db, parse_otpauth_uri,
-    prune_tombstones, record_entry_delete, record_entry_upsert, rename_folder_prefix, upsert_entry,
+    advance_hotp_counter, bootstrap_sync_meta, check_clock_skew, compute_entry_content_hash,
+    decrypt_aegis_vault, decrypt_sync_meta, delete_entry, delete_folder_prefix,
+    encrypt_aegis_vault, encrypt_sync_meta, ensure_group_path, export_otpauth_uri,
+    merge_sync_state, merge_vault_db, parse_otpauth_uri, prune_tombstones, record_entry_delete,
+    record_entry_upsert, rename_folder_prefix, sync_meta_cipher_version, upsert_entry,
     validate_entry, CoreError, ImportConflictPolicy, MasterKey, OtpInfo, OtpOutput, OtpSecret,
-    SyncEntityKind, TombstoneRecord, VaultDb, VaultEntry, VaultGroup, VaultSession,
+    SyncEntityKind, SyncMeta, TombstoneRecord, VaultDb, VaultEntry, VaultGroup, VaultSession,
     AEGIS_DB_VERSION, CONFLICT_COPY_SUFFIX, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_TOMBSTONE_RETENTION_SECS, SYNC_META_CIPHER_VERSION_V1, SYNC_META_CIPHER_VERSION_V2,
 };
 
 const TEST_BASE32_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -1069,4 +1071,132 @@ fn vault_session_open_and_import_deduplicate_entry_uuids() {
     assert_eq!(sess.db().entries.len(), 5);
     let all_ids: HashSet<&str> = sess.db().entries.iter().map(|e| e.uuid.as_str()).collect();
     assert_eq!(all_ids.len(), 5);
+}
+
+#[test]
+fn fksm_v2_random_salt_aad_legacy_v1_compat_and_wrong_key() {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+
+    let master_key = MasterKey::from_bytes([0x3Au8; 32]);
+    let wrong_key = MasterKey::from_bytes([0x99u8; 32]);
+    let mut meta = SyncMeta::new("dev-fksm");
+    record_entry_upsert(&mut meta, &make_totp_entry("e1", "alice", "Svc", vec![]), 1_000);
+
+    let c1 = encrypt_sync_meta(&meta, &master_key).unwrap();
+    let c2 = encrypt_sync_meta(&meta, &master_key).unwrap();
+    assert_eq!(&c1[..4], b"FKSM");
+    assert_eq!(sync_meta_cipher_version(&c1), Some(SYNC_META_CIPHER_VERSION_V2));
+    assert_eq!(sync_meta_cipher_version(&c2), Some(SYNC_META_CIPHER_VERSION_V2));
+    // Each write uses a fresh random 32B HKDF salt.
+    assert_ne!(&c1[5..37], &c2[5..37]);
+    assert_eq!(decrypt_sync_meta(&c1, &master_key).unwrap(), meta);
+    assert!(matches!(
+        decrypt_sync_meta(&c1, &wrong_key),
+        Err(CoreError::CorruptedCiphertext(_))
+    ));
+
+    // Tampering a single byte inside the 37-byte AAD salt fails verification.
+    let mut tampered = c1.clone();
+    tampered[10] ^= 0x01;
+    assert!(matches!(
+        decrypt_sync_meta(&tampered, &master_key),
+        Err(CoreError::CorruptedCiphertext(_))
+    ));
+
+    // Legacy FKSM\x01 ciphertext still decrypts cleanly with the same MasterKey.
+    let mut plain = serde_json::to_vec(&meta).unwrap();
+    let aad = [b'F', b'K', b'S', b'M', SYNC_META_CIPHER_VERSION_V1];
+    let nonce = [0x44u8; 12];
+    let tag = Aes256Gcm::new_from_slice(master_key.as_bytes())
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(nonce), &aad, &mut plain)
+        .unwrap();
+    let mut v1_blob = Vec::new();
+    v1_blob.extend_from_slice(&aad);
+    v1_blob.extend_from_slice(&nonce);
+    v1_blob.extend_from_slice(&plain);
+    v1_blob.extend_from_slice(tag.as_slice());
+    assert_eq!(sync_meta_cipher_version(&v1_blob), Some(SYNC_META_CIPHER_VERSION_V1));
+    assert_eq!(decrypt_sync_meta(&v1_blob, &master_key).unwrap(), meta);
+}
+
+#[test]
+fn merge_recomputes_forged_remote_hash_auto_prunes_tombstones_and_keeps_monotonic_ts() {
+    // 1. Remote sends a mutated entry while forging content_hash equal to local's hash.
+    let mut db_local = VaultDb::new_empty();
+    let orig = make_totp_entry("e-hash", "orig-name", "Svc", vec![]);
+    db_local.entries.push(orig.clone());
+    let mut meta_local = bootstrap_sync_meta(&db_local, "dev-a", 1_000);
+    let local_hash = compute_entry_content_hash(&orig);
+
+    let mut db_remote = db_local.clone();
+    db_remote.entries[0].name = "forged-remote-name".to_owned();
+    let mut meta_remote = meta_local.clone();
+    meta_remote.device_id = "dev-b".to_owned();
+    let rs = meta_remote.entries.get_mut("e-hash").unwrap();
+    rs.rev = 2;
+    rs.updated_at = 1_010;
+    rs.updated_by = "dev-b".to_owned();
+    rs.vclock.insert("dev-b".to_owned(), 1);
+    rs.content_hash = local_hash; // Forged hash pretending nothing changed!
+
+    let report = merge_sync_state(&mut db_local, &mut meta_local, &db_remote, &meta_remote, 1_020);
+    assert_eq!(report.entries_updated, vec!["e-hash"]);
+    assert_eq!(db_local.entries[0].name, "forged-remote-name");
+    assert_eq!(
+        meta_local.entries["e-hash"].content_hash,
+        compute_entry_content_hash(&db_local.entries[0])
+    );
+
+    // 2. Automatic tombstone pruning in VaultSession::open and merge_sync_state, plus expired rejection.
+    let now = 20_000_000u64;
+    let expired_ts = now - DEFAULT_TOMBSTONE_RETENTION_SECS - 10;
+    let mut meta_with_old = SyncMeta::new("dev-a");
+    meta_with_old.tombstones.insert(
+        "old-tomb".to_owned(),
+        TombstoneRecord {
+            entity_kind: SyncEntityKind::Entry,
+            rev: 1,
+            deleted_at: expired_ts,
+            deleted_by: "dev-a".to_owned(),
+            vclock: BTreeMap::from([("dev-a".to_owned(), 1)]),
+        },
+    );
+    let sess = VaultSession::open(VaultDb::new_empty(), Some(meta_with_old), "dev-a", now);
+    assert!(sess.sync_meta().tombstones.is_empty());
+    assert!(sess.is_meta_dirty());
+
+    let mut clean_db = VaultDb::new_empty();
+    let mut clean_meta = SyncMeta::new("dev-a");
+    let mut remote_expired_tomb = SyncMeta::new("dev-b");
+    remote_expired_tomb.tombstones.insert(
+        "remote-old-tomb".to_owned(),
+        TombstoneRecord {
+            entity_kind: SyncEntityKind::Entry,
+            rev: 1,
+            deleted_at: expired_ts,
+            deleted_by: "dev-b".to_owned(),
+            vclock: BTreeMap::from([("dev-b".to_owned(), 1)]),
+        },
+    );
+    let _ = merge_sync_state(
+        &mut clean_db,
+        &mut clean_meta,
+        &VaultDb::new_empty(),
+        &remote_expired_tomb,
+        now,
+    );
+    assert!(!clean_meta.tombstones.contains_key("remote-old-tomb"));
+
+    // 3. Local clock rollback keeps updated_at / deleted_at monotonic.
+    let mut sess_mono = VaultSession::new_empty("dev-mono");
+    let mut entry = make_totp_entry("e-mono", "v1", "Svc", vec![]);
+    sess_mono.upsert_entry(entry.clone(), 1_000).unwrap();
+    entry.name = "v2".to_owned();
+    sess_mono.upsert_entry(entry, 500).unwrap();
+    assert_eq!(sess_mono.sync_meta().entries["e-mono"].updated_at, 1_000);
+    sess_mono.set_entry_order(vec!["e-mono".to_owned()], 1_200);
+    sess_mono.delete_entry("e-mono", 400).unwrap();
+    assert_eq!(sess_mono.sync_meta().tombstones["e-mono"].deleted_at, 1_000);
+    assert_eq!(sess_mono.sync_meta().entry_order.as_ref().unwrap().updated_at, 1_200);
 }

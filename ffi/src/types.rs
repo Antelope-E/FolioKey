@@ -1,6 +1,7 @@
 use std::fmt;
 
 use foliokey_core::CoreError;
+use zeroize::Zeroize;
 
 /// Structured FFI error type exposed to Android/Kotlin via UniFFI.
 ///
@@ -14,6 +15,7 @@ pub enum FfiError {
     InvalidUri { detail: String },
     IoError { detail: String },
     CryptoError { detail: String },
+    SyncMetaCorrupted { detail: String },
     PairingExpired,
     SyncAuthFailed,
     RemoteVaultLocked,
@@ -32,6 +34,7 @@ impl fmt::Display for FfiError {
             Self::InvalidUri { detail } => write!(f, "invalid uri: {detail}"),
             Self::IoError { detail } => write!(f, "i/o error: {detail}"),
             Self::CryptoError { detail } => write!(f, "cryptographic error: {detail}"),
+            Self::SyncMetaCorrupted { detail } => write!(f, "sync metadata corrupted: {detail}"),
             Self::PairingExpired => f.write_str("pairing payload expired"),
             Self::SyncAuthFailed => f.write_str("sync authentication failed"),
             Self::RemoteVaultLocked => f.write_str("remote desktop vault is locked"),
@@ -90,30 +93,39 @@ impl From<std::io::Error> for FfiError {
 }
 
 /// Supported OTP token types exposed over UniFFI.
+///
+/// Non-standard imported OTP types (e.g. `yandex`, `motp`) are surfaced as [`FfiOtpType::Other`]
+/// so metadata edits preserve their underlying `entry_type` and `info` payload verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiOtpType {
     Totp,
     Hotp,
     Steam,
+    Other,
+}
+
+impl Zeroize for FfiOtpType {
+    fn zeroize(&mut self) {
+        *self = Self::Totp;
+    }
 }
 
 impl FfiOtpType {
-    pub fn as_core_str(&self) -> &'static str {
+    pub fn as_core_str(&self) -> Option<&'static str> {
         match self {
-            Self::Totp => "totp",
-            Self::Hotp => "hotp",
-            Self::Steam => "steam",
+            Self::Totp => Some("totp"),
+            Self::Hotp => Some("hotp"),
+            Self::Steam => Some("steam"),
+            Self::Other => None,
         }
     }
 
-    pub fn from_core_str(entry_type: &str) -> Result<Self, FfiError> {
+    pub fn from_core_str(entry_type: &str) -> Self {
         match entry_type.trim().to_ascii_lowercase().as_str() {
-            "totp" => Ok(Self::Totp),
-            "hotp" => Ok(Self::Hotp),
-            "steam" => Ok(Self::Steam),
-            other => Err(FfiError::InvalidInput {
-                detail: format!("unsupported otp type: {other}"),
-            }),
+            "totp" => Self::Totp,
+            "hotp" => Self::Hotp,
+            "steam" => Self::Steam,
+            _ => Self::Other,
         }
     }
 }
@@ -126,7 +138,7 @@ pub enum FfiDeleteFolderMode {
 }
 
 /// Redacted vault entry representation exposed to list/detail views (never contains `secret`).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiVaultEntry {
     pub uuid: String,
     pub otp_type: FfiOtpType,
@@ -142,9 +154,51 @@ pub struct FfiVaultEntry {
     pub updated_at: u64,
 }
 
+impl fmt::Debug for FfiVaultEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiVaultEntry")
+            .field("uuid", &self.uuid)
+            .field("otp_type", &self.otp_type)
+            .field("name", &self.name)
+            .field("issuer", &self.issuer)
+            .field("note", &"[REDACTED]")
+            .field("favorite", &self.favorite)
+            .field("groups", &self.groups)
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .field("counter", &self.counter)
+            .field("algorithm", &self.algorithm)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Zeroize for FfiVaultEntry {
+    fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        self.otp_type.zeroize();
+        self.name.zeroize();
+        self.issuer.zeroize();
+        self.note.zeroize();
+        self.favorite.zeroize();
+        for g in &mut self.groups {
+            g.zeroize();
+        }
+        self.groups.clear();
+        self.digits.zeroize();
+        self.period.zeroize();
+        self.counter.zeroize();
+        self.algorithm.zeroize();
+        self.updated_at.zeroize();
+    }
+}
+
 /// Input payload for creating or updating an entry.
 ///
 /// When updating an existing entry, setting `secret` to `None` or blank retains the existing secret.
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` because
+/// `uniffi::Record` 0.29 moves fields out by value in `FfiConverter::write`; internal handlers wrap
+/// inputs in [`zeroize::Zeroizing`].
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiEntryInput {
     pub otp_type: FfiOtpType,
@@ -158,6 +212,25 @@ pub struct FfiEntryInput {
     pub period: Option<u32>,
     pub counter: Option<u64>,
     pub algorithm: Option<String>,
+}
+
+impl Zeroize for FfiEntryInput {
+    fn zeroize(&mut self) {
+        self.otp_type.zeroize();
+        self.name.zeroize();
+        self.issuer.zeroize();
+        self.secret.zeroize();
+        self.note.zeroize();
+        self.favorite.zeroize();
+        for g in &mut self.groups {
+            g.zeroize();
+        }
+        self.groups.clear();
+        self.digits.zeroize();
+        self.period.zeroize();
+        self.counter.zeroize();
+        self.algorithm.zeroize();
+    }
 }
 
 impl fmt::Debug for FfiEntryInput {
@@ -179,7 +252,10 @@ impl fmt::Debug for FfiEntryInput {
 }
 
 /// Per-entry OTP calculation result including current and next-period code for TOTP/Steam.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+///
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+/// `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiOtpSnapshot {
     pub uuid: String,
     pub code: Option<String>,
@@ -188,6 +264,32 @@ pub struct FfiOtpSnapshot {
     pub period: u32,
     pub digits: u32,
     pub error: Option<String>,
+}
+
+impl Zeroize for FfiOtpSnapshot {
+    fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        self.code.zeroize();
+        self.next_code.zeroize();
+        self.remaining_secs.zeroize();
+        self.period.zeroize();
+        self.digits.zeroize();
+        self.error.zeroize();
+    }
+}
+
+impl fmt::Debug for FfiOtpSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiOtpSnapshot")
+            .field("uuid", &self.uuid)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("next_code", &self.next_code.as_ref().map(|_| "[REDACTED]"))
+            .field("remaining_secs", &self.remaining_secs)
+            .field("period", &self.period)
+            .field("digits", &self.digits)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// Virtual folder tree node.
@@ -210,10 +312,31 @@ pub struct FfiFolderTree {
 }
 
 /// Binary QR code module matrix (`1` = dark, `0` = light, row-major `width * width`).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+///
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+/// `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiQrMatrix {
     pub width: u32,
     pub modules: Vec<u8>,
+}
+
+impl Zeroize for FfiQrMatrix {
+    fn zeroize(&mut self) {
+        self.width.zeroize();
+        self.modules.zeroize();
+        self.modules.clear();
+    }
+}
+
+impl fmt::Debug for FfiQrMatrix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiQrMatrix")
+            .field("width", &self.width)
+            .field("modules", &"[REDACTED]")
+            .field("modules_len", &self.modules.len())
+            .finish()
+    }
 }
 
 /// Summary of an Aegis JSON vault import operation.
@@ -238,12 +361,24 @@ pub struct FfiPairingInfo {
 /// Result of completing pairing with a desktop host.
 ///
 /// Android should immediately persist `link_key` in Keystore-backed storage and wipe its buffer.
+/// Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+/// `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPairedPeerResult {
     pub peer_device_id: String,
     pub peer_device_name: String,
     pub link_key: Vec<u8>,
     pub paired_at_unix: u64,
+}
+
+impl Zeroize for FfiPairedPeerResult {
+    fn zeroize(&mut self) {
+        self.peer_device_id.zeroize();
+        self.peer_device_name.zeroize();
+        self.link_key.zeroize();
+        self.link_key.clear();
+        self.paired_at_unix.zeroize();
+    }
 }
 
 impl fmt::Debug for FfiPairedPeerResult {

@@ -10,16 +10,17 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use foliokey_core::{
     client_build_pair_init, client_build_signal_init, client_build_sync_init,
     client_finish_pairing, client_finish_signal_handshake, client_finish_sync_handshake,
-    decode_handshake_header, encode_handshake_frame, hkdf_sha256_expand, hkdf_sha256_extract,
+    decode_handshake_header, decode_handshake_nonce_b64, encode_handshake_frame,
+    hkdf_sha256_expand, hkdf_sha256_extract,
     read_frame_body_len, read_signal_frame_body_len, server_accept_signal, server_accept_sync,
     server_handle_pair_init, CoreError, HandshakeErrorBody, OtpInfo, OtpOutput, OtpSecret,
     PairGrantPayload, PairResponseMessage, PairingPayload, SyncAckPayload, SyncFrameType,
     SyncMeta, SyncSnapshotEnvelope, SyncTriggerPayload, VaultDb, VaultEntry, VaultSession,
     DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_DEVICE_FIELD_LEN,
     MAX_HANDSHAKE_FRAME_BYTES, MAX_HOST_LEN, MAX_PAIRING_HOSTS, MAX_SIGNAL_FRAME_BYTES,
-    MAX_SYNC_FRAME_BYTES, MDNS_SERVICE_TYPE, MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT,
-    MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT,
-    SYNC_PROTOCOL_VERSION,
+    MAX_SYNC_FRAME_BYTES, MAX_VCLOCK_COUNTER, MDNS_SERVICE_TYPE, MSG_HANDSHAKE_ERROR,
+    MSG_PAIR_INIT, MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT,
+    MSG_SYNC_INIT, SYNC_PROTOCOL_VERSION,
 };
 
 const TEST_SECRET_A: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -699,7 +700,7 @@ fn pairing_transcript_binding_and_grant_identity_mismatch_rejections() {
     };
     let mut grant_buf = serde_json::to_vec(&forged_grant).unwrap();
     let grant_nonce = [0x55u8; 12];
-    let cipher = Aes256Gcm::new_from_slice(&*enc_key).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&enc_key).unwrap();
     let tag = cipher
         .encrypt_in_place_detached(&Nonce::from(grant_nonce), &aad, &mut grant_buf)
         .unwrap();
@@ -714,7 +715,7 @@ fn pairing_transcript_binding_and_grant_identity_mismatch_rejections() {
     resp_transcript.extend_from_slice(&(grant_buf.len() as u32).to_be_bytes());
     resp_transcript.extend_from_slice(&grant_buf);
 
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*mac_key).unwrap();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key).unwrap();
     mac.update(&resp_transcript);
     let server_mac = mac.finalize().into_bytes();
 
@@ -994,5 +995,117 @@ fn signal_frame_body_len_enforces_64kib_limit() {
             size,
             max
         }) if size == MAX_SYNC_FRAME_BYTES + 1 && max == MAX_SYNC_FRAME_BYTES
+    ));
+}
+
+#[test]
+fn snapshot_validation_rejects_duplicates_future_ts_and_saturated_vclock() {
+    let base_now = 1_700_000_000u64;
+
+    // Duplicate entry UUID rejected.
+    let mut sess_dup = VaultSession::new_empty("dev-val");
+    let e = make_entry("dup-e", "totp", "a", "Svc", TEST_SECRET_A, false, vec![]);
+    let mut env_dup = sess_dup.export_sync_envelope("dev-val", base_now).unwrap();
+    env_dup.db.entries.push(e.clone());
+    env_dup.db.entries.push(e);
+    assert!(matches!(
+        env_dup.encode_zeroizing(),
+        Err(CoreError::InvalidSyncProtocol(_))
+    ));
+
+    // Extreme future timestamp rejected by validate_for_merge.
+    sess_dup.upsert_entry(make_entry("ok-e", "totp", "a", "Svc", TEST_SECRET_A, false, vec![]), base_now).unwrap();
+    let mut env_future = sess_dup.export_sync_envelope("dev-val", u64::MAX).unwrap();
+    assert!(matches!(
+        env_future.validate_for_merge(base_now),
+        Err(CoreError::InvalidSyncProtocol(_))
+    ));
+    env_future.sent_at_unix = base_now + 86_401;
+    assert!(matches!(
+        env_future.validate_for_merge(base_now),
+        Err(CoreError::InvalidSyncProtocol(_))
+    ));
+    env_future.sent_at_unix = base_now + 1_000;
+    assert!(env_future.validate_for_merge(base_now).is_ok());
+
+    // Saturated vclock counter rejected.
+    let mut env_sat = sess_dup.export_sync_envelope("dev-val", base_now).unwrap();
+    env_sat
+        .meta
+        .entries
+        .get_mut("ok-e")
+        .unwrap()
+        .vclock
+        .insert("dev-val".to_owned(), MAX_VCLOCK_COUNTER + 1);
+    assert!(matches!(
+        env_sat.encode_zeroizing(),
+        Err(CoreError::InvalidSyncProtocol(_))
+    ));
+
+    // In-place decrypt round-trip and auth-failure zeroization.
+    let link_key = [0x4Bu8; 32];
+    let (s_init, c_state) = client_build_sync_init(&link_key, "cli-ip", "srv-ip", base_now).unwrap();
+    let (s_acc, mut srv_cipher) =
+        server_accept_sync(&s_init, &link_key, "srv-ip", base_now, DEFAULT_MAX_CLOCK_SKEW_SECS)
+            .unwrap();
+    let mut cli_cipher =
+        client_finish_sync_handshake(c_state, &s_acc, base_now, DEFAULT_MAX_CLOCK_SKEW_SECS)
+            .unwrap();
+
+    let payload = b"secret-in-place-payload";
+    let wire = srv_cipher.seal_frame(SyncFrameType::SnapshotEnvelope, payload).unwrap();
+    let mut buf = zeroize::Zeroizing::new(wire[4..].to_vec());
+    let ft = cli_cipher.open_frame_in_place(&mut buf).unwrap();
+    assert_eq!(ft, SyncFrameType::SnapshotEnvelope);
+    assert_eq!(buf.as_slice(), payload);
+
+    // Tampered frame is zeroized on authentication failure.
+    let wire2 = srv_cipher.seal_frame(SyncFrameType::SnapshotEnvelope, b"do-not-leak").unwrap();
+    let mut bad_buf = zeroize::Zeroizing::new(wire2[4..].to_vec());
+    let last = bad_buf.len() - 1;
+    bad_buf[last] ^= 0xAA;
+    assert!(matches!(
+        cli_cipher.open_frame_in_place(&mut bad_buf),
+        Err(CoreError::SyncAuthFailed(_))
+    ));
+    assert!(bad_buf.is_empty());
+}
+
+#[test]
+fn decode_handshake_nonce_rejects_whitespace_variants() {
+    let raw = [0x5Au8; 32];
+    let valid_b64 = STANDARD.encode(raw);
+    assert_eq!(decode_handshake_nonce_b64(&valid_b64).unwrap(), raw);
+
+    for bad in [
+        format!(" {valid_b64}"),
+        format!("{valid_b64} "),
+        format!("{valid_b64}\n"),
+        format!("{}\n{}", &valid_b64[..10], &valid_b64[10..]),
+        format!("{}\t{}", &valid_b64[..4], &valid_b64[4..]),
+    ] {
+        assert!(
+            matches!(
+                decode_handshake_nonce_b64(&bad),
+                Err(CoreError::InvalidSyncProtocol(_))
+            ),
+            "whitespace nonce should be rejected: {bad:?}"
+        );
+    }
+
+    // Server sync handshake also rejects whitespace-padded client nonces.
+    let link_key = [0x4Cu8; 32];
+    let (mut init_msg, _state) =
+        client_build_sync_init(&link_key, "cli-ws", "srv-ws", 1_700_000_000).unwrap();
+    init_msg.client_nonce_b64 = format!(" {}", init_msg.client_nonce_b64);
+    assert!(matches!(
+        server_accept_sync(
+            &init_msg,
+            &link_key,
+            "srv-ws",
+            1_700_000_000,
+            DEFAULT_MAX_CLOCK_SKEW_SECS
+        ),
+        Err(CoreError::InvalidSyncProtocol(_))
     ));
 }

@@ -9,6 +9,7 @@ import type {
   ImportSummary,
   PairingSessionDto,
   ProbeAegisResultDto,
+  PublicBootstrapPrefsDto,
   QrMatrixDto,
   SyncStatusDto,
   ThemeMode,
@@ -60,6 +61,16 @@ export function unlockVault(
     password,
     enableQuickUnlock,
   });
+}
+
+export function unlockVaultRebuildSyncMeta(
+  password: string
+): Promise<VaultStatusDto> {
+  return invoke("unlock_vault_rebuild_sync_meta", { password });
+}
+
+export function setShortcutRecording(recording: boolean): Promise<void> {
+  return invoke("set_shortcut_recording", { recording });
 }
 
 export function unlockVaultWithDpapi(): Promise<VaultStatusDto> {
@@ -201,6 +212,10 @@ export function exportAegisFile(
   return invoke("export_aegis_file", { path, password });
 }
 
+export function getPublicBootstrapPrefs(): Promise<PublicBootstrapPrefsDto> {
+  return invoke("get_public_bootstrap_prefs");
+}
+
 export function getSettings(): Promise<AppSettings> {
   return invoke("get_settings");
 }
@@ -215,7 +230,7 @@ export function disableQuickUnlock(): Promise<VaultStatusDto> {
   return invoke("disable_quick_unlock");
 }
 
-export function openBackupDir(): Promise<string> {
+export function openBackupDir(): Promise<void> {
   return invoke("open_backup_dir");
 }
 
@@ -273,7 +288,7 @@ export function getCrashLogStatus(): Promise<CrashLogStatusDto> {
   return invoke("get_crash_log_status");
 }
 
-export function openCrashLogDir(): Promise<string> {
+export function openCrashLogDir(): Promise<void> {
   return invoke("open_crash_log_dir");
 }
 

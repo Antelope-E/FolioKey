@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   advanceHotp,
@@ -8,6 +15,7 @@ import {
   deleteEntry,
   deleteFolder,
   ensureFolder,
+  getPublicBootstrapPrefs,
   getSettings,
   getSyncStatus,
   getVaultStatus,
@@ -19,6 +27,7 @@ import {
   recordUserActivity,
   refreshOtps,
   renameFolder,
+  setShortcutRecording,
   startSyncServer,
   toggleEntryFavorite,
   updateEntryOrder,
@@ -71,6 +80,7 @@ import {
 } from "./utils/otpFormat";
 import {
   buildEntrySearchIndex,
+  clearPinyinCache,
   matchesSearchIndex,
   type EntrySearchIndex,
 } from "./utils/pinyin";
@@ -90,6 +100,8 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   next_otp_threshold_secs: 8,
   clipboard_clear_secs: 15,
   minimize_to_tray_after_copy: false,
+  prevent_screen_capture: true,
+  lock_on_system_lock: true,
   launch_at_startup: false,
   silent_start: false,
   theme_mode: "system",
@@ -113,6 +125,57 @@ function toOtpRecord(list: DesktopOtpSnapshot[]): Record<string, DesktopOtpSnaps
     rec[item.uuid] = item;
   }
   return rec;
+}
+
+function isSameOtpSnapshot(
+  a: DesktopOtpSnapshot | undefined,
+  b: DesktopOtpSnapshot
+): boolean {
+  if (!a || a.uuid !== b.uuid || a.next_code !== b.next_code) {
+    return false;
+  }
+  const ar = a.result;
+  const br = b.result;
+  if ("Err" in br) {
+    return "Err" in ar && ar.Err === br.Err;
+  }
+  if (!("Ok" in ar)) {
+    return false;
+  }
+  const ao = ar.Ok;
+  const bo = br.Ok;
+  if ("Hotp" in bo) {
+    return (
+      "Hotp" in ao &&
+      ao.Hotp.code === bo.Hotp.code &&
+      ao.Hotp.counter === bo.Hotp.counter
+    );
+  }
+  return (
+    "Totp" in ao &&
+    ao.Totp.code === bo.Totp.code &&
+    ao.Totp.period === bo.Totp.period &&
+    ao.Totp.remaining_seconds === bo.Totp.remaining_seconds
+  );
+}
+
+function mergeOtpSnapshots(
+  prev: Record<string, DesktopOtpSnapshot>,
+  updated: DesktopOtpSnapshot[]
+): Record<string, DesktopOtpSnapshot> {
+  const prevKeys = Object.keys(prev);
+  let changed = prevKeys.length !== updated.length;
+  const next: Record<string, DesktopOtpSnapshot> = {};
+  for (const item of updated) {
+    const existing = prev[item.uuid];
+    if (isSameOtpSnapshot(existing, item)) {
+      next[item.uuid] = existing;
+    } else {
+      next[item.uuid] = item;
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
 }
 
 export function App() {
@@ -198,7 +261,16 @@ export function App() {
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastActivityPingRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
   const hideWindowTimerRef = useRef<number | null>(null);
+  const sessionEpochRef = useRef(0);
+  const fullSettingsLoadedRef = useRef(false);
+  const entryOrderSeqRef = useRef(0);
+  const folderOrderSeqRef = useRef(0);
+  const favoriteSeqByUuidRef = useRef<Map<string, number>>(new Map());
+  const searchIndexCacheRef = useRef<
+    Map<string, { issuer: string; name: string; index: EntrySearchIndex }>
+  >(new Map());
   const otpFetchSeqRef = useRef(0);
   const lastCycleByPeriodRef = useRef<Map<number, number>>(new Map());
   const pendingPatchRef = useRef<UpdateSettingsPayload>({});
@@ -411,6 +483,14 @@ export function App() {
       if (saveStateResetTimerRef.current !== null) {
         window.clearTimeout(saveStateResetTimerRef.current);
       }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      if (hideWindowTimerRef.current !== null) {
+        window.clearTimeout(hideWindowTimerRef.current);
+        hideWindowTimerRef.current = null;
+      }
       for (const timerId of revealTimersRef.current.values()) {
         window.clearTimeout(timerId);
       }
@@ -429,20 +509,61 @@ export function App() {
     setRevealedUuids((prev) => (prev.size === 0 ? prev : new Set()));
   }, []);
 
+  const clearAllToasts = useCallback(() => {
+    const curr = activeToastRef.current;
+    if (curr) {
+      if (curr.timerId !== null) {
+        window.clearTimeout(curr.timerId);
+      }
+      if (curr.exitTimerId !== null) {
+        window.clearTimeout(curr.exitTimerId);
+      }
+      activeToastRef.current = null;
+    }
+    setToasts((prev) => (prev.length === 0 ? prev : []));
+  }, []);
+
+  const handleShortcutRecordingChange = useCallback((recording: boolean) => {
+    setIsShortcutRecording(recording);
+    void setShortcutRecording(recording).catch(() => {});
+  }, []);
+
   const clearUnlockedUiState = useCallback(() => {
+    sessionEpochRef.current += 1;
+    fullSettingsLoadedRef.current = false;
+    favoriteSeqByUuidRef.current.clear();
+    searchIndexCacheRef.current.clear();
     otpFetchSeqRef.current += 1;
     lastCycleByPeriodRef.current.clear();
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
     if (hideWindowTimerRef.current !== null) {
       window.clearTimeout(hideWindowTimerRef.current);
       hideWindowTimerRef.current = null;
     }
+    pendingPatchRef.current = {};
+    patchInFlightRef.current = false;
+    clearAllToasts();
+    clearPinyinCache();
     setEntries([]);
     setFolderTree({ roots: [], ungrouped_entry_uuids: [] });
     setOtpMap({});
+    setActiveFilter({ kind: "all" });
+    setIsShortcutRecording(false);
+    void setShortcutRecording(false).catch(() => {});
     setEntryModal({ open: false, editUuid: null });
     setImportExportMode(null);
     setSettingsOpen(false);
     setSettingsInitialTab("appearance");
+    setSettingsSaveState("idle");
+    setSettings((prev) => ({
+      ...DEFAULT_APP_SETTINGS,
+      theme_mode: prev.theme_mode,
+      auto_check_updates: prev.auto_check_updates,
+      last_update_check_ms: prev.last_update_check_ms,
+    }));
     setSyncStatus(null);
     setTrustedPeers([]);
     setLastPairedEvent(null);
@@ -456,7 +577,35 @@ export function App() {
     setSearchQuery("");
     setGlobalHidden(false);
     clearAllRevealed();
-  }, [clearAllRevealed]);
+  }, [clearAllRevealed, clearAllToasts]);
+
+  const forceSyncLockUi = useCallback(
+    (reason?: string) => {
+      clearUnlockedUiState();
+      setAutoAttemptDpapi(false);
+      setVaultStatus((prev) =>
+        prev ? { ...prev, status: "locked" } : prev
+      );
+      if (reason === "idle_timeout") {
+        pushToast("info", "长时间未操作，保险库已自动安全锁定");
+      } else if (reason === "system_lock") {
+        pushToast("info", "系统已锁屏，保险库已自动锁定");
+      } else if (reason === "system_suspend") {
+        pushToast("info", "系统进入休眠，保险库已自动锁定");
+      }
+      void getVaultStatus()
+        .then((status) => {
+          setVaultStatus(status);
+        })
+        .catch(() => {});
+    },
+    [clearUnlockedUiState, pushToast]
+  );
+
+  const isLockedError = (err: unknown): boolean => {
+    const msg = String(err);
+    return msg.includes("VaultLocked") || msg.includes("已锁定");
+  };
 
   const loadStatus = useCallback(async () => {
     try {
@@ -471,32 +620,44 @@ export function App() {
   }, [clearUnlockedUiState, pushToast]);
 
   const refreshSyncState = useCallback(async (): Promise<SyncStatusDto | null> => {
+    const epoch = sessionEpochRef.current;
     try {
       const [st, peers] = await Promise.all([
         getSyncStatus(),
         listTrustedPeers(),
       ]);
+      if (epoch !== sessionEpochRef.current) {
+        return null;
+      }
       setSyncStatus(st);
       setTrustedPeers(peers);
       return st;
-    } catch {
+    } catch (err) {
+      if (epoch === sessionEpochRef.current && isLockedError(err)) {
+        forceSyncLockUi();
+      }
       return null;
     }
-  }, []);
+  }, [forceSyncLockUi]);
 
   const loadWorkspace = useCallback(
     async (
       applyInitialPrivacy: boolean = false
     ): Promise<WorkspaceSnapshotDto | null> => {
+      const epoch = sessionEpochRef.current;
       const seq = ++otpFetchSeqRef.current;
       try {
         const [ws, loadedSettings] = await Promise.all([
           getWorkspaceSnapshot(nowUnixSecs()),
           getSettings(),
         ]);
-        if (seq !== otpFetchSeqRef.current) {
+        if (
+          epoch !== sessionEpochRef.current ||
+          seq !== otpFetchSeqRef.current
+        ) {
           return null;
         }
+        fullSettingsLoadedRef.current = true;
         // Always clear per-card temporary reveals on workspace reload; apply default privacy on initial unlock.
         clearAllRevealed();
         if (applyInitialPrivacy) {
@@ -519,6 +680,9 @@ export function App() {
         }
 
         const st = await refreshSyncState();
+        if (epoch !== sessionEpochRef.current) {
+          return null;
+        }
         if (
           applyInitialPrivacy &&
           loadedSettings.sync_auto_start &&
@@ -528,30 +692,57 @@ export function App() {
           if (!st?.running) {
             try {
               await startSyncServer();
+              if (epoch !== sessionEpochRef.current) {
+                return null;
+              }
               await refreshSyncState();
             } catch (err) {
+              if (epoch !== sessionEpochRef.current) {
+                return null;
+              }
+              if (isLockedError(err)) {
+                forceSyncLockUi();
+                return null;
+              }
               pushToast("info", `自动启动局域网同步未成功: ${String(err)}`);
             }
           }
         }
         return ws;
       } catch (err) {
+        if (epoch !== sessionEpochRef.current) {
+          return null;
+        }
+        if (isLockedError(err)) {
+          forceSyncLockUi();
+          return null;
+        }
         pushToast("error", String(err));
         return null;
       }
     },
-    [clearAllRevealed, pushToast, refreshSyncState]
+    [clearAllRevealed, forceSyncLockUi, pushToast, refreshSyncState]
   );
 
   useEffect(() => {
     void loadStatus();
-    getSettings()
-      .then((s) => {
-        setSettings(s);
+    getPublicBootstrapPrefs()
+      .then((prefs) => {
+        if (fullSettingsLoadedRef.current) {
+          return;
+        }
+        setSettings((prev) => ({
+          ...prev,
+          theme_mode: prefs.theme_mode,
+          auto_check_updates: prefs.auto_check_updates,
+          last_update_check_ms: prefs.last_update_check_ms,
+        }));
         setSettingsLoaded(true);
       })
       .catch(() => {
-        setSettingsLoaded(true);
+        if (!fullSettingsLoadedRef.current) {
+          setSettingsLoaded(true);
+        }
       });
   }, [loadStatus]);
 
@@ -567,7 +758,15 @@ export function App() {
     };
 
     applyDomTheme();
-    if (!settingsLoaded || settings.theme_mode !== "system") {
+    if (!settingsLoaded) {
+      return;
+    }
+    try {
+      window.localStorage.setItem("foliokey.themeMode", settings.theme_mode);
+    } catch {
+      // Ignore storage quota / privacy mode failures.
+    }
+    if (settings.theme_mode !== "system") {
       return;
     }
 
@@ -596,16 +795,11 @@ export function App() {
       if (disposed) {
         return;
       }
-      clearUnlockedUiState();
-      setAutoAttemptDpapi(false);
-      void loadStatus();
-      if (event.payload === "idle_timeout") {
-        pushToast("info", "长时间未操作，保险库已自动安全锁定");
-      }
+      forceSyncLockUi(event.payload);
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          void Promise.resolve(fn()).catch(() => {});
         } else {
           unlisten = fn;
         }
@@ -615,10 +809,10 @@ export function App() {
     return () => {
       disposed = true;
       if (unlisten) {
-        unlisten();
+        void Promise.resolve(unlisten()).catch(() => {});
       }
     };
-  }, [clearUnlockedUiState, loadStatus, pushToast]);
+  }, [forceSyncLockUi]);
 
   // Listen to backend LAN sync lifecycle & vault merge events with disposal guards.
   useEffect(() => {
@@ -706,7 +900,7 @@ export function App() {
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          void Promise.resolve(fn()).catch(() => {});
         } else {
           unlistenSynced = fn;
         }
@@ -720,7 +914,7 @@ export function App() {
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          void Promise.resolve(fn()).catch(() => {});
         } else {
           unlistenStatus = fn;
         }
@@ -734,7 +928,7 @@ export function App() {
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          void Promise.resolve(fn()).catch(() => {});
         } else {
           unlistenPaired = fn;
         }
@@ -748,7 +942,7 @@ export function App() {
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          void Promise.resolve(fn()).catch(() => {});
         } else {
           unlistenPresence = fn;
         }
@@ -758,16 +952,16 @@ export function App() {
     return () => {
       disposed = true;
       if (unlistenSynced) {
-        unlistenSynced();
+        void Promise.resolve(unlistenSynced()).catch(() => {});
       }
       if (unlistenStatus) {
-        unlistenStatus();
+        void Promise.resolve(unlistenStatus()).catch(() => {});
       }
       if (unlistenPaired) {
-        unlistenPaired();
+        void Promise.resolve(unlistenPaired()).catch(() => {});
       }
       if (unlistenPresence) {
-        unlistenPresence();
+        void Promise.resolve(unlistenPresence()).catch(() => {});
       }
     };
   }, [loadStatus, loadWorkspace, pushToast, refreshSyncState]);
@@ -875,6 +1069,7 @@ export function App() {
       if (disposed || document.hidden) {
         return;
       }
+      const epoch = sessionEpochRef.current;
       const seq = ++otpFetchSeqRef.current;
       const reqSec =
         targetUnixSec !== undefined
@@ -882,11 +1077,21 @@ export function App() {
           : nowUnixSecs();
       try {
         const updated = await refreshOtps(reqSec);
-        if (!disposed && seq === otpFetchSeqRef.current) {
-          setOtpMap(toOtpRecord(updated));
+        if (
+          !disposed &&
+          epoch === sessionEpochRef.current &&
+          seq === otpFetchSeqRef.current
+        ) {
+          setOtpMap((prev) => mergeOtpSnapshots(prev, updated));
         }
-      } catch {
-        // Ignore transient lock race; `vault-locked` event switches views cleanly.
+      } catch (err) {
+        if (
+          !disposed &&
+          epoch === sessionEpochRef.current &&
+          isLockedError(err)
+        ) {
+          forceSyncLockUi();
+        }
       }
     };
 
@@ -955,7 +1160,7 @@ export function App() {
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [vaultStatus?.status, uniquePeriods, clearAllRevealed]);
+  }, [vaultStatus?.status, uniquePeriods, clearAllRevealed, forceSyncLockUi]);
 
   const sortedFolderTree = useMemo(
     () => sortFolderTree(folderTree, settings.folder_order),
@@ -974,12 +1179,26 @@ export function App() {
   }, [sortedFolderTree]);
 
   const searchIndexMap = useMemo(() => {
+    const cache = searchIndexCacheRef.current;
+    const activeUuids = new Set<string>();
     const map = new Map<string, EntrySearchIndex>();
     for (const entry of entries) {
-      map.set(
-        entry.uuid,
-        buildEntrySearchIndex(entry.issuer ?? "", entry.name ?? "")
-      );
+      const issuer = entry.issuer ?? "";
+      const name = entry.name ?? "";
+      activeUuids.add(entry.uuid);
+      const cached = cache.get(entry.uuid);
+      if (cached && cached.issuer === issuer && cached.name === name) {
+        map.set(entry.uuid, cached.index);
+      } else {
+        const index = buildEntrySearchIndex(issuer, name);
+        cache.set(entry.uuid, { issuer, name, index });
+        map.set(entry.uuid, index);
+      }
+    }
+    for (const key of cache.keys()) {
+      if (!activeUuids.has(key)) {
+        cache.delete(key);
+      }
     }
     return map;
   }, [entries]);
@@ -999,6 +1218,8 @@ export function App() {
     [entries, settings.sort_mode, settings.entry_order]
   );
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const filteredEntries = useMemo(() => {
     let base: EntrySummary[] = sortedEntries;
     if (activeFilter.kind === "favorites") {
@@ -1016,14 +1237,20 @@ export function App() {
       }
     }
 
-    if (!searchQuery.trim()) {
+    if (!deferredSearchQuery.trim()) {
       return base;
     }
     return base.filter((e) => {
       const idx = searchIndexMap.get(e.uuid);
-      return idx ? matchesSearchIndex(idx, searchQuery) : true;
+      return idx ? matchesSearchIndex(idx, deferredSearchQuery) : true;
     });
-  }, [sortedEntries, sortedFolderTree, activeFilter, searchQuery, searchIndexMap]);
+  }, [
+    sortedEntries,
+    sortedFolderTree,
+    activeFilter,
+    deferredSearchQuery,
+    searchIndexMap,
+  ]);
 
   // Keep selected card scrolled into view during keyboard navigation.
   useEffect(() => {
@@ -1041,10 +1268,18 @@ export function App() {
 
   const handleCopyOtp = useCallback(
     async (uuid: string, useNext: boolean = false) => {
+      const epoch = sessionEpochRef.current;
       try {
         const res = await copyOtpCode(uuid, nowUnixSecs(), useNext);
+        if (epoch !== sessionEpochRef.current) {
+          return;
+        }
         setCopiedUuid(uuid);
-        window.setTimeout(() => {
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
+        copiedTimerRef.current = window.setTimeout(() => {
+          copiedTimerRef.current = null;
           setCopiedUuid((curr) => (curr === uuid ? null : curr));
         }, 1100);
 
@@ -1074,10 +1309,17 @@ export function App() {
           }, 180);
         }
       } catch (err) {
+        if (epoch !== sessionEpochRef.current) {
+          return;
+        }
+        if (isLockedError(err)) {
+          forceSyncLockUi();
+          return;
+        }
         pushToast("error", String(err));
       }
     },
-    [pushToast]
+    [forceSyncLockUi, pushToast]
   );
 
   const handleToggleFavorite = useCallback(
@@ -1086,6 +1328,9 @@ export function App() {
       if (!prevEntry) {
         return;
       }
+      const epoch = sessionEpochRef.current;
+      const seq = (favoriteSeqByUuidRef.current.get(uuid) ?? 0) + 1;
+      favoriteSeqByUuidRef.current.set(uuid, seq);
       const prevFav = prevEntry.favorite;
       setEntries((prev) =>
         prev.map((e) => (e.uuid === uuid ? { ...e, favorite: !prevFav } : e))
@@ -1093,19 +1338,35 @@ export function App() {
 
       try {
         const confirmedFav = await toggleEntryFavorite(uuid, nowUnixSecs());
+        if (
+          epoch !== sessionEpochRef.current ||
+          favoriteSeqByUuidRef.current.get(uuid) !== seq
+        ) {
+          return;
+        }
         setEntries((prev) =>
           prev.map((e) =>
             e.uuid === uuid ? { ...e, favorite: confirmedFav } : e
           )
         );
       } catch (err) {
+        if (epoch !== sessionEpochRef.current) {
+          return;
+        }
+        if (isLockedError(err)) {
+          forceSyncLockUi();
+          return;
+        }
+        if (favoriteSeqByUuidRef.current.get(uuid) !== seq) {
+          return;
+        }
         setEntries((prev) =>
           prev.map((e) => (e.uuid === uuid ? { ...e, favorite: prevFav } : e))
         );
         pushToast("error", String(err));
       }
     },
-    [pushToast]
+    [forceSyncLockUi, pushToast]
   );
 
   const handleToggleReveal = useCallback((uuid: string) => {
@@ -1174,6 +1435,8 @@ export function App() {
 
   const handleReorderVisible = useCallback(
     (reorderedVisibleUuids: string[]) => {
+      const epoch = sessionEpochRef.current;
+      const seq = ++entryOrderSeqRef.current;
       const prevOrder = settingsRef.current.entry_order;
       const nextOrder = reorderVisibleWithSlotPreservation(
         entriesRef.current,
@@ -1184,18 +1447,36 @@ export function App() {
       setSettings((prev) => ({ ...prev, entry_order: nextOrder }));
       updateEntryOrder(nextOrder)
         .then((cleaned) => {
+          if (
+            epoch !== sessionEpochRef.current ||
+            seq !== entryOrderSeqRef.current
+          ) {
+            return;
+          }
           setSettings((prev) => ({ ...prev, entry_order: cleaned }));
         })
         .catch((err) => {
+          if (epoch !== sessionEpochRef.current) {
+            return;
+          }
+          if (isLockedError(err)) {
+            forceSyncLockUi();
+            return;
+          }
+          if (seq !== entryOrderSeqRef.current) {
+            return;
+          }
           setSettings((prev) => ({ ...prev, entry_order: prevOrder }));
           pushToast("error", `排序保存失败: ${String(err)}`);
         });
     },
-    [pushToast]
+    [forceSyncLockUi, pushToast]
   );
 
   const handleReorderFolders = useCallback(
     (parentPath: string, nextOrder: string[]) => {
+      const epoch = sessionEpochRef.current;
+      const seq = ++folderOrderSeqRef.current;
       const prevFolderOrder = settingsRef.current.folder_order;
       const optimisticFolderOrder = {
         ...prevFolderOrder,
@@ -1207,14 +1488,30 @@ export function App() {
       }));
       updateFolderOrder(parentPath, nextOrder)
         .then((cleaned) => {
+          if (
+            epoch !== sessionEpochRef.current ||
+            seq !== folderOrderSeqRef.current
+          ) {
+            return;
+          }
           setSettings((prev) => ({ ...prev, folder_order: cleaned }));
         })
         .catch((err) => {
+          if (epoch !== sessionEpochRef.current) {
+            return;
+          }
+          if (isLockedError(err)) {
+            forceSyncLockUi();
+            return;
+          }
+          if (seq !== folderOrderSeqRef.current) {
+            return;
+          }
           setSettings((prev) => ({ ...prev, folder_order: prevFolderOrder }));
           pushToast("error", `目录排序保存失败: ${String(err)}`);
         });
     },
-    [pushToast]
+    [forceSyncLockUi, pushToast]
   );
 
   // Coalescing serial patch queue so rapid instant-preview toggles never race or snap back.
@@ -1244,10 +1541,14 @@ export function App() {
         return;
       }
 
+      const runEpoch = sessionEpochRef.current;
       patchInFlightRef.current = true;
       void (async () => {
         let hadError = false;
-        while (Object.keys(pendingPatchRef.current).length > 0) {
+        while (
+          runEpoch === sessionEpochRef.current &&
+          Object.keys(pendingPatchRef.current).length > 0
+        ) {
           const batch = pendingPatchRef.current;
           pendingPatchRef.current = {};
           const touchedStatusFields =
@@ -1257,6 +1558,9 @@ export function App() {
 
           try {
             const saved = await updateSettings(batch);
+            if (runEpoch !== sessionEpochRef.current) {
+              return;
+            }
             if (Object.keys(pendingPatchRef.current).length === 0) {
               setSettings(saved);
             }
@@ -1264,14 +1568,31 @@ export function App() {
               void loadStatus();
             }
           } catch (err) {
+            if (runEpoch !== sessionEpochRef.current) {
+              return;
+            }
             hadError = true;
             pendingPatchRef.current = {};
+            if (isLockedError(err)) {
+              forceSyncLockUi();
+              return;
+            }
             setSettingsSaveState("error");
             pushToast("error", String(err));
             try {
               const latest = await getSettings();
+              if (runEpoch !== sessionEpochRef.current) {
+                return;
+              }
               setSettings(latest);
-            } catch {
+            } catch (fetchErr) {
+              if (
+                runEpoch === sessionEpochRef.current &&
+                isLockedError(fetchErr)
+              ) {
+                forceSyncLockUi();
+                return;
+              }
               // Keep existing state if fallback fetch also fails.
             }
             if (touchedStatusFields) {
@@ -1281,6 +1602,9 @@ export function App() {
           }
         }
 
+        if (runEpoch !== sessionEpochRef.current) {
+          return;
+        }
         patchInFlightRef.current = false;
         if (!hadError) {
           setSettingsSaveState("saved");
@@ -1291,7 +1615,7 @@ export function App() {
         }
       })();
     },
-    [clearAllRevealed, loadStatus, pushToast]
+    [clearAllRevealed, forceSyncLockUi, loadStatus, pushToast]
   );
 
   const handleExportQr = useCallback((entry: EntrySummary) => {
@@ -1335,9 +1659,13 @@ export function App() {
       clearUnlockedUiState();
       setVaultStatus(next);
     } catch (err) {
+      if (isLockedError(err)) {
+        forceSyncLockUi();
+        return;
+      }
       pushToast("error", String(err));
     }
-  }, [clearUnlockedUiState, pushToast]);
+  }, [clearUnlockedUiState, forceSyncLockUi, pushToast]);
 
   const anyModalOpen =
     entryModal.open ||
@@ -1372,6 +1700,9 @@ export function App() {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
       pingActivity();
 
       if (e.key === "Escape") {
@@ -1397,6 +1728,17 @@ export function App() {
         }
         if (settingsOpen) {
           // Handled inside SettingsModal so closing plays its 170ms slide-out animation.
+          return;
+        }
+        if (
+          searchInputRef.current !== null &&
+          document.activeElement === searchInputRef.current
+        ) {
+          if (searchQuery) {
+            handleSearchChange("");
+          } else {
+            searchInputRef.current.blur();
+          }
           return;
         }
         if (searchQuery) {
@@ -1690,15 +2032,22 @@ export function App() {
       )}
 
       {importExportMode && (
-        <ImportExportModal
-          mode={importExportMode}
+        <ErrorBoundary
+          mode="local"
+          title={importExportMode === "import" ? "导入备份" : "导出备份"}
+          resetKey={importExportMode}
           onClose={() => setImportExportMode(null)}
-          onImported={() => {
-            void loadWorkspace(false);
-            void loadStatus();
-          }}
-          onToast={pushToast}
-        />
+        >
+          <ImportExportModal
+            mode={importExportMode}
+            onClose={() => setImportExportMode(null)}
+            onImported={() => {
+              void loadWorkspace(false);
+              void loadStatus();
+            }}
+            onToast={pushToast}
+          />
+        </ErrorBoundary>
       )}
 
       {settingsOpen && (
@@ -1707,7 +2056,7 @@ export function App() {
           title="设置"
           resetKey={settingsInitialTab}
           onClose={() => {
-            setIsShortcutRecording(false);
+            handleShortcutRecordingChange(false);
             setSettingsOpen(false);
           }}
         >
@@ -1725,14 +2074,14 @@ export function App() {
             updateError={updateError}
             isShortcutRecording={isShortcutRecording}
             onClose={() => {
-              setIsShortcutRecording(false);
+              handleShortcutRecordingChange(false);
               setSettingsOpen(false);
             }}
             onPatchSettings={patchSettings}
             onRefreshSyncState={refreshSyncState}
             onCheckUpdates={() => handleCheckUpdates(false)}
             onStatusChanged={() => void loadStatus()}
-            onShortcutRecordingChange={setIsShortcutRecording}
+            onShortcutRecordingChange={handleShortcutRecordingChange}
             onToast={pushToast}
           />
         </ErrorBoundary>
@@ -1753,48 +2102,55 @@ export function App() {
       )}
 
       {folderDialog && (
-        <FolderActionModal
-          dialog={folderDialog}
+        <ErrorBoundary
+          mode="local"
+          title="分组与条目操作"
+          resetKey={folderDialog.kind}
           onClose={() => setFolderDialog(null)}
-          onConfirmCreate={async (path) => {
-            await ensureFolder(path, nowUnixSecs());
-            await loadWorkspace(false);
-            await loadStatus();
-            pushToast("success", `已创建分组「${path}」`);
-          }}
-          onConfirmRename={async (oldPrefix, newPrefix) => {
-            await renameFolder(oldPrefix, newPrefix, nowUnixSecs());
-            if (
-              activeFilter.kind === "folder" &&
-              (activeFilter.path === oldPrefix ||
-                activeFilter.path.startsWith(`${oldPrefix}/`))
-            ) {
-              setActiveFilter({ kind: "all" });
-            }
-            await loadWorkspace(false);
-            await loadStatus();
-            pushToast("success", `分组已重命名为「${newPrefix}」`);
-          }}
-          onConfirmDeleteFolder={async (prefix) => {
-            await deleteFolder(prefix, nowUnixSecs());
-            if (
-              activeFilter.kind === "folder" &&
-              (activeFilter.path === prefix ||
-                activeFilter.path.startsWith(`${prefix}/`))
-            ) {
-              setActiveFilter({ kind: "all" });
-            }
-            await loadWorkspace(false);
-            await loadStatus();
-            pushToast("info", "分组标签已删除，关联密钥条目已保留");
-          }}
-          onConfirmDeleteEntry={async (uuid) => {
-            await deleteEntry(uuid, nowUnixSecs());
-            await loadWorkspace(false);
-            await loadStatus();
-            pushToast("info", "条目已删除（已在本地自动备份）");
-          }}
-        />
+        >
+          <FolderActionModal
+            dialog={folderDialog}
+            onClose={() => setFolderDialog(null)}
+            onConfirmCreate={async (path) => {
+              await ensureFolder(path, nowUnixSecs());
+              await loadWorkspace(false);
+              await loadStatus();
+              pushToast("success", `已创建分组「${path}」`);
+            }}
+            onConfirmRename={async (oldPrefix, newPrefix) => {
+              await renameFolder(oldPrefix, newPrefix, nowUnixSecs());
+              if (
+                activeFilter.kind === "folder" &&
+                (activeFilter.path === oldPrefix ||
+                  activeFilter.path.startsWith(`${oldPrefix}/`))
+              ) {
+                setActiveFilter({ kind: "all" });
+              }
+              await loadWorkspace(false);
+              await loadStatus();
+              pushToast("success", `分组已重命名为「${newPrefix}」`);
+            }}
+            onConfirmDeleteFolder={async (prefix) => {
+              await deleteFolder(prefix, nowUnixSecs());
+              if (
+                activeFilter.kind === "folder" &&
+                (activeFilter.path === prefix ||
+                  activeFilter.path.startsWith(`${prefix}/`))
+              ) {
+                setActiveFilter({ kind: "all" });
+              }
+              await loadWorkspace(false);
+              await loadStatus();
+              pushToast("info", "分组标签已删除，关联密钥条目已保留");
+            }}
+            onConfirmDeleteEntry={async (uuid) => {
+              await deleteEntry(uuid, nowUnixSecs());
+              await loadWorkspace(false);
+              await loadStatus();
+              pushToast("info", "条目已删除（已在本地自动备份）");
+            }}
+          />
+        </ErrorBoundary>
       )}
 
       <ToastStack

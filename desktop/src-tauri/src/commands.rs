@@ -5,10 +5,12 @@ use std::process::Command;
 use std::sync::Arc;
 
 use foliokey_core::{
-    decrypt_aegis_vault, encrypt_aegis_vault, export_otpauth_uri, generate_otp_for_entry,
-    is_encrypted_aegis_vault, parse_otpauth_uri, EntryOtpSnapshot, EntrySummary, FolderTree,
-    FolderTreeOptions, ImportConflictPolicy, ImportSummary, OtpOutput, SyncMeta, VaultDb,
-    VaultEntry, VaultSession, DEFAULT_TOTP_PERIOD,
+    create_vault_key_material, decrypt_aegis_vault, encrypt_aegis_vault,
+    encrypt_aegis_vault_with_key_material, encrypt_sync_meta, export_otpauth_uri,
+    generate_otp_for_entry, is_encrypted_aegis_vault, parse_otpauth_uri,
+    verify_password_against_key_material, EntryOtpSnapshot, EntrySummary, FolderTree,
+    FolderTreeOptions, ImportConflictPolicy, ImportSummary, OtpOutput, VaultDb, VaultEntry,
+    VaultSession, DEFAULT_TOTP_PERIOD, MAX_VAULT_JSON_BYTES,
 };
 use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
@@ -18,21 +20,21 @@ use zeroize::Zeroizing;
 
 use crate::dpapi;
 use crate::error::{AppError, AppResult};
-use crate::state::{now_unix, AppState};
+use crate::state::{now_unix, AppState, UnlockedVault};
 use crate::storage::{
-    self, backups_dir_path, clamp_clipboard_clear_secs, clamp_next_otp_threshold, count_backups,
-    load_sync_meta_if_present, load_vault_db, normalize_folder_path, sanitize_folder_order,
-    sanitize_sync_device_name, save_settings, sync_meta_file_path, validate_card_density,
-    validate_grid_columns, validate_next_otp_mode, validate_sort_mode, validate_sync_port,
-    validate_theme_mode, vault_exists, write_encrypted_vault, write_sync_meta, AppSettings,
+    self, archive_corrupt_sync_meta_files, backups_dir_path, clamp_clipboard_clear_secs,
+    clamp_next_otp_threshold, clear_vault_backups_and_write_baseline,
+    commit_vault_and_meta_atomically, count_backups, load_encrypted_vault_with_key,
+    load_or_migrate_sync_meta, normalize_folder_path, read_file_bounded, sanitize_folder_order,
+    sanitize_sync_device_name, save_settings, validate_card_density, validate_grid_columns,
+    validate_next_otp_mode, validate_sort_mode, validate_sync_port, validate_theme_mode,
+    vault_exists, write_sync_meta, AppSettings,
 };
 use crate::sync_peers::{self, TrustedPeerDto};
 use crate::sync_server::{
     self, PairingSessionDto, SyncEventSink, SyncStatusDto, TauriSyncEventSink,
 };
 use crate::updater::{self, UpdateCheckResultDto};
-
-const MAX_IMPORT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VaultStatusDto {
@@ -55,8 +57,14 @@ pub struct WorkspaceSnapshotDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CopyOtpResultDto {
-    pub code: String,
     pub clear_after_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicBootstrapPrefsDto {
+    pub theme_mode: String,
+    pub auto_check_updates: bool,
+    pub last_update_check_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +115,8 @@ pub struct UpdateSettingsPayload {
     pub sync_port: Option<u16>,
     pub sync_auto_start: Option<bool>,
     pub auto_check_updates: Option<bool>,
+    pub prevent_screen_capture: Option<bool>,
+    pub lock_on_system_lock: Option<bool>,
 }
 
 /// Applies an incremental settings patch on top of `previous`, preserving omitted fields,
@@ -180,6 +190,12 @@ pub(crate) fn apply_settings_patch(
     if let Some(auto_check_updates) = payload.auto_check_updates {
         next.auto_check_updates = auto_check_updates;
     }
+    if let Some(prevent_screen_capture) = payload.prevent_screen_capture {
+        next.prevent_screen_capture = prevent_screen_capture;
+    }
+    if let Some(lock_on_system_lock) = payload.lock_on_system_lock {
+        next.lock_on_system_lock = lock_on_system_lock;
+    }
 
     Ok(next)
 }
@@ -194,23 +210,22 @@ where
         .map_err(|err| AppError::Io(format!("后台任务调度失败: {err}")))?
 }
 
-fn read_validated_aegis_file(path: &str) -> AppResult<Vec<u8>> {
+fn read_validated_aegis_file(path: &str) -> AppResult<Zeroizing<Vec<u8>>> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput(
             "请选择有效的 Aegis JSON 文件".to_owned(),
         ));
     }
-    let meta = fs::metadata(trimmed)?;
-    if !meta.is_file() {
-        return Err(AppError::InvalidInput("目标路径不是有效文件".to_owned()));
-    }
-    if meta.len() > MAX_IMPORT_FILE_BYTES {
-        return Err(AppError::InvalidInput(
-            "文件体积超过 50 MiB 安全上限，已拒绝读取".to_owned(),
-        ));
-    }
-    Ok(fs::read(trimmed)?)
+    let bytes = read_file_bounded(Path::new(trimmed), MAX_VAULT_JSON_BYTES as u64).map_err(
+        |err| match err {
+            AppError::InvalidInput(_) => AppError::InvalidInput(
+                "文件体积超过 32 MiB 安全上限，已拒绝读取".to_owned(),
+            ),
+            other => other,
+        },
+    )?;
+    Ok(Zeroizing::new(bytes))
 }
 
 fn validate_new_password(password: &str) -> AppResult<()> {
@@ -258,9 +273,44 @@ pub(crate) fn build_entry_qr_matrix(entry: &VaultEntry) -> AppResult<QrMatrixDto
     Ok(QrMatrixDto { size, modules })
 }
 
-/// Persists dirty vault and/or sync metadata off the `session` lock using a caller-held `io_mutex` guard.
+/// Ensures the vault is unlocked before serving privileged management IPC commands.
+fn require_unlocked(state: &AppState) -> AppResult<()> {
+    if !state.is_unlocked()? {
+        return Err(AppError::VaultLocked);
+    }
+    Ok(())
+}
+
+/// Resolves `%SystemRoot%\explorer.exe` via `GetSystemWindowsDirectoryW` (never relies on PATH).
+#[cfg(windows)]
+fn resolve_system_explorer_path() -> AppResult<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(AppError::Io("无法定位系统目录".to_owned()));
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return Err(AppError::Io("无法定位系统目录".to_owned()));
+        }
+        let dir = OsString::from_wide(&buf[..len2]);
+        return Ok(std::path::PathBuf::from(dir).join("explorer.exe"));
+    }
+    let dir = OsString::from_wide(&buf[..len]);
+    Ok(std::path::PathBuf::from(dir).join("explorer.exe"))
+}
+
+/// Executes a copy-on-write mutation on `UnlockedVault::session`, commits dirty `vault` and/or
+/// `sync_meta` atomically using staged `.tmp` files and rollback snapshots, and replaces the
+/// in-memory session only after disk persistence succeeds.
 ///
-/// Lock order: `io_mutex` (held by caller) -> `session` -> `active_password`.
+/// Lock order: `io_mutex` (held by caller) -> `unlocked`.
 fn mutate_and_persist_with_io_guard<F, R>(
     state: &AppState,
     _io_guard: &std::sync::MutexGuard<'_, ()>,
@@ -269,54 +319,50 @@ fn mutate_and_persist_with_io_guard<F, R>(
 where
     F: FnOnce(&mut VaultSession) -> AppResult<R>,
 {
-
-    let (result, vault_snapshot, meta_snapshot) = {
-        let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-        let session = sess_guard.as_mut().ok_or(AppError::VaultLocked)?;
-        let out = f(session)?;
-
-        let vault_snap = if session.is_vault_dirty() {
-            let pass_guard = state
-                .active_password
-                .lock()
-                .map_err(|_| AppError::StatePoisoned)?;
-            let pass = pass_guard.as_ref().ok_or(AppError::VaultLocked)?;
-            Some((session.db().clone(), Zeroizing::new(pass.as_str().to_owned())))
-        } else {
-            None
-        };
-
-        let meta_snap = if session.is_meta_dirty() {
-            Some(session.sync_meta().clone())
-        } else {
-            None
-        };
-
-        (out, vault_snap, meta_snap)
+    let (mut tx_session, km) = {
+        let guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        let vault = guard.as_ref().ok_or(AppError::VaultLocked)?;
+        (vault.session.clone_for_tx(), vault.key_material.clone())
     };
 
-    let mut wrote_vault = false;
-    if let Some((db, pass)) = vault_snapshot {
-        let vault_bytes = encrypt_aegis_vault(&db, &*pass)?;
-        write_encrypted_vault(&state.data_dir, &vault_bytes)?;
-        wrote_vault = true;
-    }
+    let result = f(&mut tx_session)?;
 
-    let mut wrote_meta = false;
-    if let Some(meta) = meta_snapshot {
-        write_sync_meta(&state.data_dir, &meta)?;
-        wrote_meta = true;
-    }
+    let vault_bytes = if tx_session.is_vault_dirty() {
+        Some(encrypt_aegis_vault_with_key_material(tx_session.db(), &km)?)
+    } else {
+        None
+    };
+    let meta_bytes = if tx_session.is_meta_dirty() {
+        Some(encrypt_sync_meta(
+            tx_session.sync_meta(),
+            km.master_key(),
+        )?)
+    } else {
+        None
+    };
 
-    if wrote_vault || wrote_meta {
-        let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-        if let Some(session) = sess_guard.as_mut() {
-            if wrote_vault {
-                session.mark_vault_saved();
-            }
-            if wrote_meta {
-                session.mark_meta_saved();
-            }
+    if vault_bytes.is_some() || meta_bytes.is_some() {
+        if !state.is_unlocked()? {
+            return Err(AppError::VaultLocked);
+        }
+        commit_vault_and_meta_atomically(
+            &state.data_dir,
+            vault_bytes.as_deref().map(Vec::as_slice),
+            meta_bytes.as_deref(),
+            vault_bytes.is_some(),
+        )?;
+        if vault_bytes.is_some() {
+            tx_session.mark_vault_saved();
+        }
+        if meta_bytes.is_some() {
+            tx_session.mark_meta_saved();
+        }
+
+        let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        if let Some(vault) = guard.as_mut() {
+            vault.session = tx_session;
+        } else {
+            return Err(AppError::VaultLocked);
         }
     }
 
@@ -328,7 +374,7 @@ fn mutate_and_persist_off_lock<F, R>(state: &AppState, f: F) -> AppResult<R>
 where
     F: FnOnce(&mut VaultSession) -> AppResult<R>,
 {
-    let io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    let io_guard = state.lock_io();
     mutate_and_persist_with_io_guard(state, &io_guard, f)
 }
 
@@ -338,26 +384,28 @@ fn init_session_with_io_lock(
     password: Zeroizing<String>,
     enable_quick_unlock: bool,
 ) -> AppResult<VaultStatusDto> {
-    let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    let _io_guard = state.lock_io();
     if vault_exists(&state.data_dir) {
         return Err(AppError::VaultAlreadyExists);
     }
 
-    let vault_bytes = encrypt_aegis_vault(session.db(), &*password)?;
+    let key_material = create_vault_key_material(&*password)?;
+    let vault_bytes = encrypt_aegis_vault_with_key_material(session.db(), &key_material)?;
+    let meta_bytes = encrypt_sync_meta(session.sync_meta(), key_material.master_key())?;
     let dpapi_cipher = if enable_quick_unlock {
-        Some(dpapi::protect_bytes(password.as_bytes())?)
+        Some(dpapi::protect_quick_unlock_password(&password)?)
     } else {
         None
     };
 
-    write_encrypted_vault(&state.data_dir, &vault_bytes)?;
+    commit_vault_and_meta_atomically(
+        &state.data_dir,
+        Some(&vault_bytes),
+        Some(&meta_bytes),
+        false,
+    )?;
     session.mark_vault_saved();
-
-    if let Err(err) = write_sync_meta(&state.data_dir, session.sync_meta()) {
-        eprintln!("FolioKey warning: failed to write initial sync_meta.enc: {err}");
-    } else {
-        session.mark_meta_saved();
-    }
+    session.mark_meta_saved();
 
     let mut dpapi_enabled = false;
     if let Some(cipher) = dpapi_cipher {
@@ -366,39 +414,94 @@ fn init_session_with_io_lock(
     }
 
     {
-        let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-        *sess_guard = Some(session);
+        let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        *guard = Some(UnlockedVault {
+            session,
+            key_material,
+        });
     }
-    {
-        let mut pass_guard = state
-            .active_password
-            .lock()
-            .map_err(|_| AppError::StatePoisoned)?;
-        *pass_guard = Some(password);
-    }
-    {
+    let settings_snap = {
         let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
         settings.quick_unlock_enabled = dpapi_enabled;
-        save_settings(&state.data_dir, &settings)?;
-    }
+        settings.clone()
+    };
+    save_settings(&state.data_dir, &settings_snap)?;
 
     state.touch_activity();
     build_vault_status(state)
+}
+
+fn persist_unlocked_session_dirty(
+    data_dir: &Path,
+    session: &mut VaultSession,
+    key_material: &foliokey_core::VaultKeyMaterial,
+) -> AppResult<()> {
+    let vault_bytes = if session.is_vault_dirty() {
+        Some(encrypt_aegis_vault_with_key_material(
+            session.db(),
+            key_material,
+        )?)
+    } else {
+        None
+    };
+    let meta_bytes = if session.is_meta_dirty() {
+        Some(encrypt_sync_meta(
+            session.sync_meta(),
+            key_material.master_key(),
+        )?)
+    } else {
+        None
+    };
+    if vault_bytes.is_some() || meta_bytes.is_some() {
+        commit_vault_and_meta_atomically(
+            data_dir,
+            vault_bytes.as_deref().map(Vec::as_slice),
+            meta_bytes.as_deref(),
+            vault_bytes.is_some(),
+        )?;
+        if vault_bytes.is_some() {
+            session.mark_vault_saved();
+        }
+        if meta_bytes.is_some() {
+            session.mark_meta_saved();
+        }
+    }
+    Ok(())
+}
+
+fn seed_orders_from_settings(
+    session: &mut VaultSession,
+    local_entry_order: Vec<String>,
+    local_folder_order: BTreeMap<String, Vec<String>>,
+    now: u64,
+) {
+    if session.sync_meta().entry_order.is_none() && !local_entry_order.is_empty() {
+        let _ = session.set_entry_order(local_entry_order, now);
+    }
+    if session.sync_meta().folder_orders.is_empty() && !local_folder_order.is_empty() {
+        for (parent, items) in local_folder_order {
+            let _ = session.set_folder_order(parent, items, now);
+        }
+    }
 }
 
 fn unlock_with_password_internal(
     state: &AppState,
     password: Zeroizing<String>,
     enable_quick_unlock: Option<bool>,
+    upgrade_dpapi_v2: bool,
 ) -> AppResult<VaultStatusDto> {
-    let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    if password.is_empty() {
+        return Err(AppError::InvalidInput("主密码不能为空".to_owned()));
+    }
+    let _io_guard = state.lock_io();
 
     if !vault_exists(&state.data_dir) {
         return Err(AppError::VaultNotInitialized);
     }
 
-    let db = load_vault_db(&state.data_dir, &password)?;
-    let existing_meta = load_sync_meta_if_present(&state.data_dir);
+    let (db, key_material) = load_encrypted_vault_with_key(&state.data_dir, &password)?;
+    let existing_meta = load_or_migrate_sync_meta(&state.data_dir, key_material.master_key())?;
     let (device_id, local_entry_order, local_folder_order) = {
         let settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
         (
@@ -410,43 +513,104 @@ fn unlock_with_password_internal(
 
     let now = now_unix();
     let mut session = VaultSession::open(db, existing_meta, device_id, now);
-    if session.sync_meta().entry_order.is_none() && !local_entry_order.is_empty() {
-        let _ = session.set_entry_order(local_entry_order, now);
+    seed_orders_from_settings(&mut session, local_entry_order, local_folder_order, now);
+    if let Err(err) = persist_unlocked_session_dirty(&state.data_dir, &mut session, &key_material) {
+        eprintln!(
+            "FolioKey warning: failed to persist dirty session state during unlock: {}",
+            crate::sanitize_crash_text(&err.to_string())
+        );
     }
-    if session.sync_meta().folder_orders.is_empty() && !local_folder_order.is_empty() {
-        for (parent, items) in local_folder_order {
-            let _ = session.set_folder_order(parent, items, now);
-        }
-    }
-    if session.is_meta_dirty() {
-        match write_sync_meta(&state.data_dir, session.sync_meta()) {
-            Ok(()) => session.mark_meta_saved(),
-            Err(err) => {
-                // Non-fatal: failing to persist bootstrapped sidecar metadata must never lock out the vault.
+
+    if matches!(enable_quick_unlock, Some(true)) {
+        dpapi::save_quick_unlock_password(&state.data_dir, &password)?;
+        let settings_snap = {
+            let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+            settings.quick_unlock_enabled = true;
+            settings.clone()
+        };
+        save_settings(&state.data_dir, &settings_snap)?;
+    } else if upgrade_dpapi_v2 {
+        if let Ok(upgraded) = dpapi::protect_quick_unlock_password(&password) {
+            if let Err(err) = dpapi::write_quick_unlock_bytes(&state.data_dir, &upgraded) {
                 eprintln!(
-                    "FolioKey warning: failed to persist bootstrapped sync_meta.enc during unlock: {err}"
+                    "FolioKey warning: failed to upgrade quick unlock credential to v2: {}",
+                    crate::sanitize_crash_text(&err.to_string())
                 );
             }
         }
     }
 
-    if matches!(enable_quick_unlock, Some(true)) {
-        dpapi::save_quick_unlock_password(&state.data_dir, &password)?;
-        let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
-        settings.quick_unlock_enabled = true;
-        save_settings(&state.data_dir, &settings)?;
+    {
+        let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        *guard = Some(UnlockedVault {
+            session,
+            key_material,
+        });
+    }
+    state.touch_activity();
+
+    build_vault_status(state)
+}
+
+fn unlock_vault_rebuild_sync_meta_internal(
+    state: &AppState,
+    password: Zeroizing<String>,
+) -> AppResult<VaultStatusDto> {
+    if password.is_empty() {
+        return Err(AppError::InvalidInput("主密码不能为空".to_owned()));
+    }
+    let _io_guard = state.lock_io();
+
+    if !vault_exists(&state.data_dir) {
+        return Err(AppError::VaultNotInitialized);
     }
 
-    {
-        let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-        *sess_guard = Some(session);
+    // Verify master password FIRST; wrong password fails cleanly with zero disk modifications.
+    let (db, key_material) = load_encrypted_vault_with_key(&state.data_dir, &password)?;
+
+    // Archive unreadable sync_meta.enc (and legacy local_meta.dpapi if present) before rebuilding.
+    archive_corrupt_sync_meta_files(&state.data_dir)?;
+
+    let (device_id, local_entry_order, local_folder_order) = {
+        let settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+        (
+            settings.device_id.clone(),
+            settings.entry_order.clone(),
+            settings.folder_order.clone(),
+        )
+    };
+
+    let now = now_unix();
+    let mut session = VaultSession::open(db, None, device_id, now);
+    seed_orders_from_settings(&mut session, local_entry_order, local_folder_order, now);
+
+    // Always emit a fresh FKSM v2 sync_meta.enc (plus vault if deduplicated).
+    let vault_bytes = if session.is_vault_dirty() {
+        Some(encrypt_aegis_vault_with_key_material(
+            session.db(),
+            &key_material,
+        )?)
+    } else {
+        None
+    };
+    let meta_bytes = encrypt_sync_meta(session.sync_meta(), key_material.master_key())?;
+    commit_vault_and_meta_atomically(
+        &state.data_dir,
+        vault_bytes.as_deref().map(Vec::as_slice),
+        Some(&meta_bytes),
+        vault_bytes.is_some(),
+    )?;
+    if vault_bytes.is_some() {
+        session.mark_vault_saved();
     }
+    session.mark_meta_saved();
+
     {
-        let mut pass_guard = state
-            .active_password
-            .lock()
-            .map_err(|_| AppError::StatePoisoned)?;
-        *pass_guard = Some(password);
+        let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        *guard = Some(UnlockedVault {
+            session,
+            key_material,
+        });
     }
     state.touch_activity();
 
@@ -490,9 +654,9 @@ fn with_session_ref<F, R>(state: &AppState, touch: bool, f: F) -> AppResult<R>
 where
     F: FnOnce(&VaultSession) -> AppResult<R>,
 {
-    let sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-    let session = sess_guard.as_ref().ok_or(AppError::VaultLocked)?;
-    let out = f(session)?;
+    let guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+    let vault = guard.as_ref().ok_or(AppError::VaultLocked)?;
+    let out = f(&vault.session)?;
     if touch {
         state.touch_activity();
     }
@@ -502,6 +666,18 @@ where
 #[tauri::command]
 pub fn get_vault_status(state: State<'_, AppState>) -> AppResult<VaultStatusDto> {
     build_vault_status(&state)
+}
+
+#[tauri::command]
+pub fn get_public_bootstrap_prefs(
+    state: State<'_, AppState>,
+) -> AppResult<PublicBootstrapPrefsDto> {
+    let guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+    Ok(PublicBootstrapPrefsDto {
+        theme_mode: guard.theme_mode.clone(),
+        auto_check_updates: guard.auto_check_updates,
+        last_update_check_ms: guard.last_update_check_ms,
+    })
 }
 
 #[tauri::command]
@@ -572,7 +748,21 @@ pub async fn unlock_vault(
             &state,
             pass_guard,
             if enable_quick_unlock { Some(true) } else { None },
+            false,
         )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unlock_vault_rebuild_sync_meta(
+    app: AppHandle,
+    password: String,
+) -> AppResult<VaultStatusDto> {
+    let pass_guard = Zeroizing::new(password);
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        unlock_vault_rebuild_sync_meta_internal(&state, pass_guard)
     })
     .await
 }
@@ -589,12 +779,18 @@ pub async fn unlock_vault_with_dpapi(app: AppHandle) -> AppResult<VaultStatusDto
             settings.quick_unlock_enabled
         };
         if !enabled {
-            return Err(AppError::InvalidInput("未启用 DPAPI 快捷解锁".to_owned()));
+            return Err(AppError::InvalidInput("未启用系统凭据快捷解锁".to_owned()));
         }
-        let password = dpapi::load_quick_unlock_password(&state.data_dir)?;
-        unlock_with_password_internal(&state, password, None)
+        let (password, needs_upgrade) = dpapi::load_quick_unlock_password(&state.data_dir)?;
+        unlock_with_password_internal(&state, password, None, needs_upgrade)
     })
     .await
+}
+
+#[tauri::command]
+pub fn set_shortcut_recording(state: State<'_, AppState>, recording: bool) -> AppResult<()> {
+    state.set_shortcut_recording(recording);
+    Ok(())
 }
 
 #[tauri::command]
@@ -606,6 +802,101 @@ pub fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> AppResult<Vault
     build_vault_status(&state)
 }
 
+fn change_vault_password_with_hook<F>(
+    state: &AppState,
+    old_pass: Zeroizing<String>,
+    new_pass: Zeroizing<String>,
+    before_memory_commit: F,
+) -> AppResult<VaultStatusDto>
+where
+    F: FnOnce(),
+{
+    let _io_guard = state.lock_io();
+
+    let (db_clone, current_km, meta_clone, quick_enabled) = {
+        let guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        let vault = guard.as_ref().ok_or(AppError::VaultLocked)?;
+        let settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+        (
+            vault.session.db().clone(),
+            vault.key_material.clone(),
+            vault.session.sync_meta().clone(),
+            settings.quick_unlock_enabled,
+        )
+    };
+
+    verify_password_against_key_material(&current_km, &*old_pass)
+        .map_err(|_| AppError::InvalidInput("原主密码不正确".to_owned()))?;
+
+    let new_km = create_vault_key_material(&*new_pass)?;
+    let new_vault_bytes = encrypt_aegis_vault_with_key_material(&db_clone, &new_km)?;
+    let new_meta_bytes = encrypt_sync_meta(&meta_clone, new_km.master_key())?;
+    let dpapi_cipher = if quick_enabled {
+        Some(dpapi::protect_quick_unlock_password(&new_pass)?)
+    } else {
+        None
+    };
+
+    if !state.is_unlocked()? {
+        drop(new_km);
+        return Err(AppError::VaultLocked);
+    }
+
+    commit_vault_and_meta_atomically(
+        &state.data_dir,
+        Some(&new_vault_bytes),
+        Some(&new_meta_bytes),
+        false,
+    )?;
+
+    before_memory_commit();
+
+    let committed = {
+        let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+        if let Some(vault) = guard.as_mut() {
+            vault.session.mark_vault_saved();
+            vault.session.mark_meta_saved();
+            vault.key_material = new_km;
+            true
+        } else {
+            drop(new_km);
+            false
+        }
+    };
+
+    if let Err(err) = clear_vault_backups_and_write_baseline(&state.data_dir, &new_vault_bytes) {
+        eprintln!(
+            "FolioKey warning: failed to rotate backups after password change: {}",
+            crate::sanitize_crash_text(&err.to_string())
+        );
+    }
+
+    if let Some(cipher) = dpapi_cipher {
+        if let Err(err) = dpapi::write_quick_unlock_bytes(&state.data_dir, &cipher) {
+            let _ = dpapi::clear_quick_unlock_password(&state.data_dir);
+            let settings_snap = state.settings.lock().ok().map(|mut settings| {
+                settings.quick_unlock_enabled = false;
+                settings.auto_unlock_with_dpapi = false;
+                settings.clone()
+            });
+            if let Some(snap) = settings_snap {
+                let _ = save_settings(&state.data_dir, &snap);
+            }
+            if committed {
+                state.touch_activity();
+            }
+            return Err(AppError::Dpapi(format!(
+                "主密码已更新，但保存新的快捷解锁凭据失败，已自动禁用快捷解锁：{err}"
+            )));
+        }
+    }
+
+    if committed {
+        state.touch_activity();
+    }
+    build_vault_status(state)
+}
+
 #[tauri::command]
 pub async fn change_vault_password(
     app: AppHandle,
@@ -614,93 +905,12 @@ pub async fn change_vault_password(
 ) -> AppResult<VaultStatusDto> {
     let old_pass = Zeroizing::new(old_password);
     let new_pass = Zeroizing::new(new_password);
+    validate_new_password(&old_pass)?;
     validate_new_password(&new_pass)?;
 
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
-
-        let (db_clone, meta_to_write, quick_enabled) = {
-            let sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            let session = sess_guard.as_ref().ok_or(AppError::VaultLocked)?;
-
-            let active_guard = state
-                .active_password
-                .lock()
-                .map_err(|_| AppError::StatePoisoned)?;
-            let current = active_guard.as_ref().ok_or(AppError::VaultLocked)?;
-            if current.as_str() != old_pass.as_str() {
-                return Err(AppError::InvalidInput("原主密码不正确".to_owned()));
-            }
-
-            let settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
-            let meta_snap: Option<SyncMeta> =
-                if session.is_meta_dirty() || !sync_meta_file_path(&state.data_dir).is_file() {
-                    Some(session.sync_meta().clone())
-                } else {
-                    None
-                };
-
-            (session.db().clone(), meta_snap, settings.quick_unlock_enabled)
-        };
-
-        // Pre-encrypt vault and pre-protect DPAPI ciphertext before writing anything to disk.
-        let vault_bytes = encrypt_aegis_vault(&db_clone, &*new_pass)?;
-        let dpapi_cipher = if quick_enabled {
-            Some(dpapi::protect_bytes(new_pass.as_bytes())?)
-        } else {
-            None
-        };
-
-        // Commit vault.aegis.json atomically and immediately synchronize in-memory active password.
-        write_encrypted_vault(&state.data_dir, &vault_bytes)?;
-        {
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            if let Some(session) = sess_guard.as_mut() {
-                session.mark_vault_saved();
-            }
-            let mut active_guard = state
-                .active_password
-                .lock()
-                .map_err(|_| AppError::StatePoisoned)?;
-            *active_guard = Some(new_pass);
-        }
-
-        if let Some(meta) = meta_to_write {
-            match write_sync_meta(&state.data_dir, &meta) {
-                Ok(()) => {
-                    let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-                    if let Some(session) = sess_guard.as_mut() {
-                        session.mark_meta_saved();
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "FolioKey warning: failed to update sync_meta.enc after password change: {err}"
-                    );
-                }
-            }
-        }
-
-        // Persist updated DPAPI quick-unlock credential; on failure, disable quick unlock cleanly
-        // so stale old-password DPAPI data never remains on disk.
-        if let Some(cipher) = dpapi_cipher {
-            if let Err(err) = dpapi::write_quick_unlock_bytes(&state.data_dir, &cipher) {
-                let _ = dpapi::clear_quick_unlock_password(&state.data_dir);
-                if let Ok(mut settings) = state.settings.lock() {
-                    settings.quick_unlock_enabled = false;
-                    settings.auto_unlock_with_dpapi = false;
-                    let _ = save_settings(&state.data_dir, &settings);
-                }
-                state.touch_activity();
-                return Err(AppError::Dpapi(format!(
-                    "主密码已更新，但写入新的 DPAPI 快捷凭据失败，已自动禁用快捷解锁: {err}"
-                )));
-            }
-        }
-
-        state.touch_activity();
-        build_vault_status(&state)
+        change_vault_password_with_hook(&state, old_pass, new_pass, || {})
     })
     .await
 }
@@ -745,7 +955,7 @@ pub fn copy_otp_code(
     let ts = unix_ts.unwrap_or_else(now_unix);
     let want_next = use_next.unwrap_or(false);
 
-    let code = with_session_ref(&state, true, |session| {
+    let code: Zeroizing<String> = with_session_ref(&state, true, |session| {
         let entry = session.get_entry_detail(&uuid)?;
         let target_ts = if want_next {
             let kind = entry.entry_type.trim().to_ascii_lowercase();
@@ -770,7 +980,7 @@ pub fn copy_otp_code(
             OtpOutput::Totp(t) => t.code,
             OtpOutput::Hotp { code, .. } => code,
         };
-        Ok(code)
+        Ok(Zeroizing::new(code))
     })?;
 
     let clear_secs = {
@@ -780,7 +990,6 @@ pub fn copy_otp_code(
 
     state.clipboard.copy_sensitive_text(&code, clear_secs)?;
     Ok(CopyOtpResultDto {
-        code,
         clear_after_secs: clear_secs,
     })
 }
@@ -827,21 +1036,27 @@ pub async fn delete_entry_cmd(
     let app_for_task = app.clone();
     run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        let io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let io_guard = state.lock_io();
         let next_entry_order = mutate_and_persist_with_io_guard(&state, &io_guard, |session| {
             let _ = session.delete_entry(&uuid, ts)?;
             Ok(session.get_entry_order())
         })?;
 
-        // Mirror `core` single-source `entry_order` back to `settings.json` while holding `io_mutex`.
-        if let Ok(mut settings) = state.settings.lock() {
+        // Mirror `core` single-source `entry_order` back to `settings.json` off the settings lock.
+        let settings_to_save = state.settings.lock().ok().and_then(|mut settings| {
             if settings.entry_order != next_entry_order {
                 settings.entry_order = next_entry_order;
-                if let Err(err) = save_settings(&state.data_dir, &settings) {
-                    eprintln!(
-                        "FolioKey warning: failed to mirror entry_order after delete: {err}"
-                    );
-                }
+                Some(settings.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(snap) = settings_to_save {
+            if let Err(err) = save_settings(&state.data_dir, &snap) {
+                eprintln!(
+                    "FolioKey warning: failed to mirror entry_order after delete: {}",
+                    crate::sanitize_crash_text(&err.to_string())
+                );
             }
         }
         Ok(true)
@@ -898,48 +1113,57 @@ pub async fn update_entry_order(app: AppHandle, order: Vec<String>) -> AppResult
     let app_for_task = app.clone();
     let (cleaned_order, meta_changed) = run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let _io_guard = state.lock_io();
 
-        let (cleaned_order, meta_snapshot) = {
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            let session = sess_guard.as_mut().ok_or(AppError::VaultLocked)?;
-            let existing_uuids: HashSet<String> =
-                session.db().entries.iter().map(|e| e.uuid.clone()).collect();
-
-            let mut seen = HashSet::new();
-            let cleaned: Vec<String> = order
-                .into_iter()
-                .filter(|uuid| existing_uuids.contains(uuid) && seen.insert(uuid.clone()))
-                .collect();
-
-            let now = now_unix();
-            let changed = session.set_entry_order(cleaned.clone(), now);
-            let meta_snap = if changed && session.is_meta_dirty() {
-                Some(session.sync_meta().clone())
-            } else {
-                None
-            };
-            (cleaned, meta_snap)
+        let (mut tx_session, mk) = {
+            let guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+            let vault = guard.as_ref().ok_or(AppError::VaultLocked)?;
+            (
+                vault.session.clone_for_tx(),
+                vault.key_material.master_key().clone(),
+            )
         };
 
-        let mut wrote_meta = false;
-        if let Some(meta) = meta_snapshot {
-            write_sync_meta(&state.data_dir, &meta)?;
-            wrote_meta = true;
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            if let Some(session) = sess_guard.as_mut() {
-                session.mark_meta_saved();
-            }
-        }
+        let existing_uuids: HashSet<String> = tx_session
+            .db()
+            .entries
+            .iter()
+            .map(|e| e.uuid.clone())
+            .collect();
+        let mut seen = HashSet::new();
+        let cleaned: Vec<String> = order
+            .into_iter()
+            .filter(|uuid| existing_uuids.contains(uuid) && seen.insert(uuid.clone()))
+            .collect();
 
-        {
+        let now = now_unix();
+        let changed = tx_session.set_entry_order(cleaned.clone(), now);
+        let wrote_meta = if changed && tx_session.is_meta_dirty() {
+            if !state.is_unlocked()? {
+                return Err(AppError::VaultLocked);
+            }
+            write_sync_meta(&state.data_dir, tx_session.sync_meta(), &mk)?;
+            tx_session.mark_meta_saved();
+            let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+            if let Some(vault) = guard.as_mut() {
+                vault.session = tx_session;
+            } else {
+                return Err(AppError::VaultLocked);
+            }
+            true
+        } else {
+            false
+        };
+
+        let settings_snap = {
             let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
-            settings.entry_order = cleaned_order.clone();
-            save_settings(&state.data_dir, &settings)?;
-        }
+            settings.entry_order = cleaned.clone();
+            settings.clone()
+        };
+        save_settings(&state.data_dir, &settings_snap)?;
 
         state.touch_activity();
-        Ok((cleaned_order, wrote_meta))
+        Ok((cleaned, wrote_meta))
     })
     .await?;
 
@@ -989,82 +1213,84 @@ pub async fn update_folder_order(
     let app_for_task = app.clone();
     let (next_folder_order, meta_changed) = run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let _io_guard = state.lock_io();
 
         let parent_norm = normalize_folder_path(&parent_path);
-        let (canonical_parent, cleaned_children, meta_snapshot) = {
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            let session = sess_guard.as_mut().ok_or(AppError::VaultLocked)?;
-            let tree = session.build_folder_tree_with_options(FolderTreeOptions {
-                case_insensitive_merge: true,
-            });
-
-            let (canon, direct_children_by_lower) = if parent_norm.is_empty() {
-                let map: HashMap<String, String> = tree
-                    .roots
-                    .iter()
-                    .map(|n| (n.full_path.to_lowercase(), n.full_path.clone()))
-                    .collect();
-                (String::new(), map)
-            } else if let Some(node) = tree.find_node_case_insensitive(&parent_norm) {
-                let map: HashMap<String, String> = node
-                    .children
-                    .iter()
-                    .map(|n| (n.full_path.to_lowercase(), n.full_path.clone()))
-                    .collect();
-                (node.full_path.clone(), map)
-            } else {
-                (parent_norm, HashMap::new())
-            };
-
-            let mut seen = HashSet::new();
-            let cleaned: Vec<String> = order
-                .into_iter()
-                .filter_map(|raw| {
-                    let norm = normalize_folder_path(&raw);
-                    if norm.is_empty() {
-                        return None;
-                    }
-                    direct_children_by_lower
-                        .get(&norm.to_lowercase())
-                        .cloned()
-                })
-                .filter(|path| seen.insert(path.clone()))
-                .collect();
-
-            let now = now_unix();
-            let changed = session.set_folder_order(canon.clone(), cleaned.clone(), now);
-            let meta_snap = if changed && session.is_meta_dirty() {
-                Some(session.sync_meta().clone())
-            } else {
-                None
-            };
-            (canon, cleaned, meta_snap)
+        let (mut tx_session, mk) = {
+            let guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+            let vault = guard.as_ref().ok_or(AppError::VaultLocked)?;
+            (
+                vault.session.clone_for_tx(),
+                vault.key_material.master_key().clone(),
+            )
         };
 
-        let mut wrote_meta = false;
-        if let Some(meta) = meta_snapshot {
-            write_sync_meta(&state.data_dir, &meta)?;
-            wrote_meta = true;
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            if let Some(session) = sess_guard.as_mut() {
-                session.mark_meta_saved();
-            }
-        }
+        let tree = tx_session.build_folder_tree_with_options(FolderTreeOptions {
+            case_insensitive_merge: true,
+        });
+        let (canon, direct_children_by_lower) = if parent_norm.is_empty() {
+            let map: HashMap<String, String> = tree
+                .roots
+                .iter()
+                .map(|n| (n.full_path.to_lowercase(), n.full_path.clone()))
+                .collect();
+            (String::new(), map)
+        } else if let Some(node) = tree.find_node_case_insensitive(&parent_norm) {
+            let map: HashMap<String, String> = node
+                .children
+                .iter()
+                .map(|n| (n.full_path.to_lowercase(), n.full_path.clone()))
+                .collect();
+            (node.full_path.clone(), map)
+        } else {
+            (parent_norm, HashMap::new())
+        };
 
-        let next_folder_order = {
-            let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
-            if cleaned_children.is_empty() {
-                settings.folder_order.remove(&canonical_parent);
+        let mut seen = HashSet::new();
+        let cleaned: Vec<String> = order
+            .into_iter()
+            .filter_map(|raw| {
+                let norm = normalize_folder_path(&raw);
+                if norm.is_empty() {
+                    return None;
+                }
+                direct_children_by_lower
+                    .get(&norm.to_lowercase())
+                    .cloned()
+            })
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+
+        let now = now_unix();
+        let changed = tx_session.set_folder_order(canon.clone(), cleaned.clone(), now);
+        let wrote_meta = if changed && tx_session.is_meta_dirty() {
+            if !state.is_unlocked()? {
+                return Err(AppError::VaultLocked);
+            }
+            write_sync_meta(&state.data_dir, tx_session.sync_meta(), &mk)?;
+            tx_session.mark_meta_saved();
+            let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+            if let Some(vault) = guard.as_mut() {
+                vault.session = tx_session;
             } else {
-                settings
-                    .folder_order
-                    .insert(canonical_parent, cleaned_children);
+                return Err(AppError::VaultLocked);
+            }
+            true
+        } else {
+            false
+        };
+
+        let (next_folder_order, settings_snap) = {
+            let mut settings = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+            if cleaned.is_empty() {
+                settings.folder_order.remove(&canon);
+            } else {
+                settings.folder_order.insert(canon, cleaned);
             }
             let _ = sanitize_folder_order(&mut settings.folder_order);
-            save_settings(&state.data_dir, &settings)?;
-            settings.folder_order.clone()
+            (settings.folder_order.clone(), settings.clone())
         };
+        save_settings(&state.data_dir, &settings_snap)?;
 
         state.touch_activity();
         Ok((next_folder_order, wrote_meta))
@@ -1105,7 +1331,7 @@ pub async fn rename_folder_cmd(
     let app_for_task = app.clone();
     let count = run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        let io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let io_guard = state.lock_io();
         let (count, mut next_folder_orders) =
             mutate_and_persist_with_io_guard(&state, &io_guard, |session| {
                 let renamed = session.rename_folder_prefix(&old_prefix, &new_prefix, ts)?;
@@ -1114,14 +1340,20 @@ pub async fn rename_folder_cmd(
 
         if count > 0 {
             let _ = sanitize_folder_order(&mut next_folder_orders);
-            if let Ok(mut settings) = state.settings.lock() {
+            let settings_snap = state.settings.lock().ok().and_then(|mut settings| {
                 if settings.folder_order != next_folder_orders {
                     settings.folder_order = next_folder_orders;
-                    if let Err(err) = save_settings(&state.data_dir, &settings) {
-                        eprintln!(
-                            "FolioKey warning: failed to mirror folder_order after rename: {err}"
-                        );
-                    }
+                    Some(settings.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(snap) = settings_snap {
+                if let Err(err) = save_settings(&state.data_dir, &snap) {
+                    eprintln!(
+                        "FolioKey warning: failed to mirror folder_order after rename: {}",
+                        crate::sanitize_crash_text(&err.to_string())
+                    );
                 }
             }
         }
@@ -1144,7 +1376,7 @@ pub async fn delete_folder_cmd(
     let app_for_task = app.clone();
     let count = run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        let io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let io_guard = state.lock_io();
         let (count, mut next_folder_orders) =
             mutate_and_persist_with_io_guard(&state, &io_guard, |session| {
                 let deleted = session.delete_folder_prefix(&prefix, ts)?;
@@ -1153,14 +1385,20 @@ pub async fn delete_folder_cmd(
 
         if count > 0 {
             let _ = sanitize_folder_order(&mut next_folder_orders);
-            if let Ok(mut settings) = state.settings.lock() {
+            let settings_snap = state.settings.lock().ok().and_then(|mut settings| {
                 if settings.folder_order != next_folder_orders {
                     settings.folder_order = next_folder_orders;
-                    if let Err(err) = save_settings(&state.data_dir, &settings) {
-                        eprintln!(
-                            "FolioKey warning: failed to mirror folder_order after delete: {err}"
-                        );
-                    }
+                    Some(settings.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(snap) = settings_snap {
+                if let Err(err) = save_settings(&state.data_dir, &snap) {
+                    eprintln!(
+                        "FolioKey warning: failed to mirror folder_order after delete: {}",
+                        crate::sanitize_crash_text(&err.to_string())
+                    );
                 }
             }
         }
@@ -1208,64 +1446,9 @@ pub async fn import_aegis_file(
         let incoming: VaultDb = decrypt_aegis_vault(&raw, &*pass_guard)?;
         drop(pass_guard);
 
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
-        let (summary, vault_snapshot, meta_snapshot) = {
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            let session = sess_guard.as_mut().ok_or(AppError::VaultLocked)?;
-            let incoming_bytes = serde_json::to_vec(&foliokey_core::AegisVaultFile {
-                version: foliokey_core::AEGIS_VAULT_VERSION,
-                header: foliokey_core::VaultHeader {
-                    slots: None,
-                    params: None,
-                    extra: Default::default(),
-                },
-                db: foliokey_core::VaultDbField::Plaintext(incoming),
-                extra: Default::default(),
-            })?;
-            let summary = session.import_aegis_vault(&incoming_bytes, "", policy, ts)?;
-
-            let vault_snap = if session.is_vault_dirty() {
-                let pass_guard = state
-                    .active_password
-                    .lock()
-                    .map_err(|_| AppError::StatePoisoned)?;
-                let pass = pass_guard.as_ref().ok_or(AppError::VaultLocked)?;
-                Some((session.db().clone(), Zeroizing::new(pass.as_str().to_owned())))
-            } else {
-                None
-            };
-            let meta_snap = if session.is_meta_dirty() {
-                Some(session.sync_meta().clone())
-            } else {
-                None
-            };
-            (summary, vault_snap, meta_snap)
-        };
-
-        let mut wrote_vault = false;
-        if let Some((db, pass)) = vault_snapshot {
-            let vault_bytes = encrypt_aegis_vault(&db, &*pass)?;
-            write_encrypted_vault(&state.data_dir, &vault_bytes)?;
-            wrote_vault = true;
-        }
-        let mut wrote_meta = false;
-        if let Some(meta) = meta_snapshot {
-            write_sync_meta(&state.data_dir, &meta)?;
-            wrote_meta = true;
-        }
-        if wrote_vault || wrote_meta {
-            let mut sess_guard = state.session.lock().map_err(|_| AppError::StatePoisoned)?;
-            if let Some(session) = sess_guard.as_mut() {
-                if wrote_vault {
-                    session.mark_vault_saved();
-                }
-                if wrote_meta {
-                    session.mark_meta_saved();
-                }
-            }
-        }
-
-        state.touch_activity();
+        let summary = mutate_and_persist_off_lock(&state, move |session| {
+            Ok(session.merge_decrypted_vault_db(incoming, policy, ts)?)
+        })?;
         Ok(summary)
     })
     .await?;
@@ -1307,6 +1490,7 @@ pub async fn export_aegis_file(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    require_unlocked(&state)?;
     let guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
     Ok(guard.clone())
 }
@@ -1317,7 +1501,9 @@ pub async fn update_settings(
     payload: UpdateSettingsPayload,
 ) -> AppResult<AppSettings> {
     let state = app.state::<AppState>();
+    require_unlocked(&state)?;
     let _op_guard = state.settings_op_mutex.lock().await;
+    require_unlocked(&state)?;
 
     let previous = {
         let guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
@@ -1376,6 +1562,7 @@ pub async fn update_settings(
     }
 
     let theme_changed = previous.theme_mode != next.theme_mode;
+    let capture_changed = previous.prevent_screen_capture != next.prevent_screen_capture;
     let prev_quick_unlock = previous.quick_unlock_enabled;
     let explicit_quick_unlock = payload.quick_unlock_enabled;
     let autostart_changed =
@@ -1383,9 +1570,10 @@ pub async fn update_settings(
     let app_for_io = app.clone();
 
     // 2) Execute selective Windows autostart + DPAPI updates + order merges + save inside `io_mutex`.
-    let saved = run_blocking(move || {
+    let saved_res = run_blocking(move || {
         let state = app_for_io.state::<AppState>();
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        let _io_guard = state.lock_io();
+        require_unlocked(&state)?;
 
         if autostart_changed {
             crate::autostart::set_autostart_enabled(next.launch_at_startup)?;
@@ -1396,38 +1584,60 @@ pub async fn update_settings(
                 || (explicit_quick_unlock == Some(true)
                     && !dpapi::has_quick_unlock_password(&state.data_dir)))
         {
-            let active_pass_copy = {
-                let pass_guard = state
-                    .active_password
-                    .lock()
-                    .map_err(|_| AppError::StatePoisoned)?;
-                pass_guard
-                    .as_ref()
-                    .map(|p| Zeroizing::new(p.as_str().to_owned()))
-            };
-            if let Some(active_pass) = active_pass_copy {
-                dpapi::save_quick_unlock_password(&state.data_dir, &active_pass)?;
-            } else if !dpapi::has_quick_unlock_password(&state.data_dir) {
-                return Err(AppError::VaultLocked);
+            if !dpapi::has_quick_unlock_password(&state.data_dir) {
+                return Err(AppError::InvalidInput(
+                    "出于安全考虑，不在内存中保留主密码，请锁定后在解锁界面勾选启用快捷解锁"
+                        .to_owned(),
+                ));
             }
         } else if !next.quick_unlock_enabled && prev_quick_unlock {
             dpapi::clear_quick_unlock_password(&state.data_dir)?;
         }
 
-        let mut guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
-        next.entry_order = guard.entry_order.clone();
-        next.folder_order = guard.folder_order.clone();
-        next.last_update_check_ms = guard.last_update_check_ms;
-        save_settings(&state.data_dir, &next)?;
-        *guard = next.clone();
+        let merged = {
+            let guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+            next.entry_order = guard.entry_order.clone();
+            next.folder_order = guard.folder_order.clone();
+            next.last_update_check_ms = guard.last_update_check_ms;
+            next
+        };
+        save_settings(&state.data_dir, &merged)?;
+        {
+            let mut guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
+            *guard = merged.clone();
+        }
         state.touch_activity();
-        Ok(next)
+        Ok(merged)
     })
-    .await?;
+    .await;
 
-    if theme_changed {
-        if let Some(window) = app.get_webview_window("main") {
+    let saved = match saved_res {
+        Ok(s) => s,
+        Err(err) => {
+            if shortcut_changed && crate::is_global_shortcut_ready(&app) {
+                let gs = app.global_shortcut();
+                let _ = gs.unregister_all();
+                if !previous.global_shortcut.is_empty() {
+                    if let Ok(prev_parsed) = previous.global_shortcut.parse::<Shortcut>() {
+                        if let Err(rb_err) = gs.register(prev_parsed) {
+                            state.set_shortcut_warning(Some(format!(
+                                "设置保存失败，且恢复原快捷键 \"{}\" 也失败：{rb_err}",
+                                previous.global_shortcut
+                            )));
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(window) = app.get_webview_window("main") {
+        if theme_changed {
             crate::apply_windows_titlebar_theme(&window, &saved.theme_mode);
+        }
+        if capture_changed {
+            crate::apply_window_screen_capture_protection(&window, saved.prevent_screen_capture);
         }
     }
 
@@ -1436,26 +1646,30 @@ pub async fn update_settings(
 
 #[tauri::command]
 pub fn disable_quick_unlock(state: State<'_, AppState>) -> AppResult<VaultStatusDto> {
-    let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    require_unlocked(&state)?;
+    let _io_guard = state.lock_io();
     dpapi::clear_quick_unlock_password(&state.data_dir)?;
-    {
+    let settings_snap = {
         let mut guard = state.settings.lock().map_err(|_| AppError::StatePoisoned)?;
         guard.quick_unlock_enabled = false;
         guard.auto_unlock_with_dpapi = false;
-        save_settings(&state.data_dir, &guard)?;
-    }
+        guard.clone()
+    };
+    save_settings(&state.data_dir, &settings_snap)?;
     state.touch_activity();
     build_vault_status(&state)
 }
 
 #[tauri::command]
-pub fn open_backup_dir(state: State<'_, AppState>) -> AppResult<String> {
+pub fn open_backup_dir(state: State<'_, AppState>) -> AppResult<()> {
+    require_unlocked(&state)?;
     let dir = backups_dir_path(&state.data_dir);
     fs::create_dir_all(&dir)?;
 
     #[cfg(windows)]
     {
-        Command::new("explorer.exe")
+        let explorer = resolve_system_explorer_path()?;
+        Command::new(explorer)
             .arg(&dir)
             .spawn()
             .map_err(|e| AppError::Io(format!("无法打开备份目录: {e}")))?;
@@ -1466,7 +1680,7 @@ pub fn open_backup_dir(state: State<'_, AppState>) -> AppResult<String> {
     }
 
     state.touch_activity();
-    Ok(dir.to_string_lossy().into_owned())
+    Ok(())
 }
 
 #[tauri::command]
@@ -1542,11 +1756,11 @@ pub async fn list_trusted_peers_cmd(app: AppHandle) -> AppResult<Vec<TrustedPeer
     let app_for_task = app.clone();
     let mut dtos: Vec<TrustedPeerDto> = run_blocking(move || {
         let state = app_for_task.state::<AppState>();
-        if !state.is_unlocked()? {
-            return Err(AppError::VaultLocked);
-        }
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        require_unlocked(&state)?;
+        let _io_guard = state.lock_io();
         let peers = sync_peers::load_peers(&state.data_dir)?;
+        let handle = state.sync_handle();
+        sync_server::sync_peer_cache_from_disk(&handle, &peers);
         Ok(peers.iter().map(TrustedPeerDto::from).collect())
     })
     .await?;
@@ -1568,11 +1782,11 @@ pub async fn revoke_trusted_peer_cmd(
     let peer_id_for_task = peer_device_id.clone();
     let mut remaining: Vec<TrustedPeerDto> = run_blocking(move || {
         let state = app_clone.state::<AppState>();
-        if !state.is_unlocked()? {
-            return Err(AppError::VaultLocked);
-        }
-        let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+        require_unlocked(&state)?;
+        let _io_guard = state.lock_io();
         let (_removed, peers) = sync_peers::remove_peer(&state.data_dir, &peer_id_for_task)?;
+        let handle = state.sync_handle();
+        sync_server::remove_peer_from_cache(&handle, &peer_id_for_task);
         state.touch_activity();
         Ok(peers.iter().map(TrustedPeerDto::from).collect())
     })
@@ -1580,6 +1794,7 @@ pub async fn revoke_trusted_peer_cmd(
 
     let handle = app.state::<AppState>().sync_handle();
     let sink = TauriSyncEventSink::new(app.clone());
+    sync_server::cancel_active_syncs_for_peer(&handle, &peer_device_id).await;
     sync_server::disconnect_online_peer(&handle, Some(&sink), &peer_device_id).await;
     let online_ids = sync_server::online_peer_ids(&handle).await;
     for dto in &mut remaining {
@@ -1608,12 +1823,14 @@ pub async fn check_for_updates(app: AppHandle) -> AppResult<UpdateCheckResultDto
 
         if result.is_ok() {
             let state = app.state::<AppState>();
-            if let Ok(_io_guard) = state.io_mutex.lock() {
-                if let Ok(mut guard) = state.settings.lock() {
-                    guard.last_update_check_ms = checked_at_ms;
-                    let _ = save_settings(&state.data_dir, &guard);
-                }
-            };
+            let _io_guard = state.lock_io();
+            let snap = state.settings.lock().ok().map(|mut guard| {
+                guard.last_update_check_ms = checked_at_ms;
+                guard.clone()
+            });
+            if let Some(s) = snap {
+                let _ = save_settings(&state.data_dir, &s);
+            }
         }
 
         result
@@ -1646,7 +1863,8 @@ pub fn get_crash_log_status(state: State<'_, AppState>) -> AppResult<CrashLogSta
 }
 
 #[tauri::command]
-pub fn open_crash_log_dir(state: State<'_, AppState>) -> AppResult<String> {
+pub fn open_crash_log_dir(state: State<'_, AppState>) -> AppResult<()> {
+    require_unlocked(&state)?;
     fs::create_dir_all(&state.data_dir)?;
     let crash_path = state.data_dir.join("crash.log");
 
@@ -1654,13 +1872,14 @@ pub fn open_crash_log_dir(state: State<'_, AppState>) -> AppResult<String> {
     {
         use std::os::windows::process::CommandExt;
 
+        let explorer = resolve_system_explorer_path()?;
         let path_str = crash_path.to_string_lossy();
         let spawned = if crash_path.is_file() && !path_str.contains('"') {
-            Command::new("explorer.exe")
+            Command::new(explorer)
                 .raw_arg(format!("/select,\"{}\"", path_str))
                 .spawn()
         } else {
-            Command::new("explorer.exe").arg(&state.data_dir).spawn()
+            Command::new(explorer).arg(&state.data_dir).spawn()
         };
         spawned.map_err(|e| AppError::Io(format!("无法打开日志目录: {e}")))?;
     }
@@ -1670,15 +1889,14 @@ pub fn open_crash_log_dir(state: State<'_, AppState>) -> AppResult<String> {
         let _ = Command::new("xdg-open").arg(&state.data_dir).spawn();
     }
 
-    if state.is_unlocked().unwrap_or(false) {
-        state.touch_activity();
-    }
-    Ok(state.data_dir.to_string_lossy().into_owned())
+    state.touch_activity();
+    Ok(())
 }
 
 #[tauri::command]
 pub fn clear_crash_log(state: State<'_, AppState>) -> AppResult<CrashLogStatusDto> {
-    let _io_guard = state.io_mutex.lock().map_err(|_| AppError::StatePoisoned)?;
+    require_unlocked(&state)?;
+    let _io_guard = state.lock_io();
     let _crash_guard = match crate::CRASH_LOG_LOCK.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -1689,9 +1907,7 @@ pub fn clear_crash_log(state: State<'_, AppState>) -> AppResult<CrashLogStatusDt
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    if state.is_unlocked().unwrap_or(false) {
-        state.touch_activity();
-    }
+    state.touch_activity();
     Ok(CrashLogStatusDto {
         exists: false,
         size_bytes: 0,
@@ -1701,6 +1917,11 @@ pub fn clear_crash_log(state: State<'_, AppState>) -> AppResult<CrashLogStatusDt
 /// Shows, unminimizes, and focuses the main window (used by tray, single-instance, and hotkey).
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        let prevent = app
+            .try_state::<AppState>()
+            .and_then(|s| s.settings.lock().ok().map(|g| g.prevent_screen_capture))
+            .unwrap_or(true);
+        crate::apply_window_screen_capture_protection(&window, prevent);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -1709,6 +1930,12 @@ pub fn show_main_window(app: &AppHandle) {
 
 /// Toggles visibility of the main window when the global shortcut is triggered.
 pub fn toggle_main_window(app: &AppHandle) {
+    if app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.is_shortcut_recording())
+    {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let is_visible = window.is_visible().unwrap_or(false);
         let is_minimized = window.is_minimized().unwrap_or(false);
@@ -1716,6 +1943,11 @@ pub fn toggle_main_window(app: &AppHandle) {
         if is_visible && !is_minimized && is_focused {
             let _ = window.hide();
         } else {
+            let prevent = app
+                .try_state::<AppState>()
+                .and_then(|s| s.settings.lock().ok().map(|g| g.prevent_screen_capture))
+                .unwrap_or(true);
+            crate::apply_window_screen_capture_protection(&window, prevent);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -1815,14 +2047,16 @@ mod tests {
 
     #[test]
     fn update_settings_payload_partial_patch_preserves_other_fields_and_orders() -> AppResult<()> {
-        let mut prev = AppSettings::default();
-        prev.quick_unlock_enabled = true;
-        prev.auto_unlock_with_dpapi = true;
-        prev.auto_lock_minutes = 15;
-        prev.global_shortcut = "Alt+Shift+F".to_owned();
-        prev.grid_columns = "2".to_owned();
-        prev.theme_mode = "dark".to_owned();
-        prev.entry_order = vec!["e-1".to_owned(), "e-2".to_owned()];
+        let mut prev = AppSettings {
+            quick_unlock_enabled: true,
+            auto_unlock_with_dpapi: true,
+            auto_lock_minutes: 15,
+            global_shortcut: "Alt+Shift+F".to_owned(),
+            grid_columns: "2".to_owned(),
+            theme_mode: "dark".to_owned(),
+            entry_order: vec!["e-1".to_owned(), "e-2".to_owned()],
+            ..Default::default()
+        };
         prev.folder_order
             .insert("".to_owned(), vec!["工作".to_owned(), "个人".to_owned()]);
 
@@ -1845,6 +2079,152 @@ mod tests {
         assert_eq!(merged2.global_shortcut, "");
         assert!(!merged2.quick_unlock_enabled);
         assert!(!merged2.auto_unlock_with_dpapi);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_otp_result_dto_omits_plaintext_code() -> AppResult<()> {
+        let dto = CopyOtpResultDto {
+            clear_after_secs: 15,
+        };
+        let json = serde_json::to_string(&dto)?;
+        assert!(!json.contains("code"));
+        assert!(json.contains("clear_after_secs"));
+        Ok(())
+    }
+
+    #[test]
+    fn require_unlocked_rejects_locked_state() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_lock_gate_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(temp_dir, AppSettings::default());
+        assert!(matches!(require_unlocked(&state), Err(AppError::VaultLocked)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn change_vault_password_concurrent_lock_leaves_unlocked_none() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_rekey_lock_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir)?;
+        let state = AppState::new(temp_dir.clone(), AppSettings::default());
+        let old_pass = Zeroizing::new("OldPass!123".to_owned());
+        let new_pass = Zeroizing::new("NewPass!456".to_owned());
+
+        let mut db = VaultDb::new_empty();
+        db.entries
+            .push(make_test_entry("u-1", "totp", Some(30), None));
+        let session = VaultSession::open(db, None, "dev-rekey", 1_700_000_000);
+        let _ = init_session_with_io_lock(&state, session, old_pass.clone(), false)?;
+        let prev_activity = 100u64;
+        state
+            .last_activity_unix
+            .store(prev_activity, std::sync::atomic::Ordering::SeqCst);
+
+        let status = change_vault_password_with_hook(&state, old_pass, new_pass.clone(), || {
+            let _ = state.lock_internal();
+        })?;
+        assert_eq!(status.status, "locked");
+        assert!(!state.is_unlocked()?);
+        assert_eq!(
+            state
+                .last_activity_unix
+                .load(std::sync::atomic::Ordering::SeqCst),
+            prev_activity
+        );
+
+        let unlocked = unlock_with_password_internal(&state, new_pass, None, false)?;
+        assert_eq!(unlocked.status, "unlocked");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_unlocked_mutex_still_zeroizes_on_lock_internal() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_poison_lock_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(temp_dir, AppSettings::default());
+        let km = create_vault_key_material("PoisonTest!1")?;
+        let session = VaultSession::new_empty("dev-poison");
+        {
+            let mut guard = state.unlocked.lock().map_err(|_| AppError::StatePoisoned)?;
+            *guard = Some(UnlockedVault {
+                session,
+                key_material: km,
+            });
+        }
+
+        let unlocked_arc = Arc::clone(&state.unlocked);
+        let handle = std::thread::spawn(move || {
+            let _guard = unlocked_arc.lock();
+            panic!("intentional test panic to poison mutex");
+        });
+        assert!(handle.join().is_err());
+
+        assert!(state.lock_internal()?);
+        let recovered = state.unlocked.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(recovered.is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unlock_vault_rebuild_sync_meta_wrong_password_preserves_and_right_password_recovers(
+    ) -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_rescue_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir)?;
+        let state = AppState::new(temp_dir.clone(), AppSettings::default());
+        let pass = Zeroizing::new("RescuePass!123".to_owned());
+
+        let mut db = VaultDb::new_empty();
+        db.entries
+            .push(make_test_entry("u-rescue", "totp", Some(30), None));
+        let session = VaultSession::open(db, None, "dev-rescue", 1_700_000_000);
+        let _ = init_session_with_io_lock(&state, session, pass.clone(), false)?;
+        let _ = state.lock_internal()?;
+
+        let meta_path = storage::sync_meta_file_path(&temp_dir);
+        fs::write(&meta_path, b"corrupted-sync-meta-bytes")?;
+
+        let normal_err = unlock_with_password_internal(&state, pass.clone(), None, false);
+        assert!(matches!(normal_err, Err(AppError::SyncMetaCorrupted(_))));
+
+        let wrong_res = unlock_vault_rebuild_sync_meta_internal(
+            &state,
+            Zeroizing::new("WrongPass!".to_owned()),
+        );
+        assert!(matches!(
+            wrong_res,
+            Err(AppError::Core(foliokey_core::CoreError::InvalidPassword))
+        ));
+        assert!(meta_path.is_file());
+        assert_eq!(fs::read(&meta_path)?, b"corrupted-sync-meta-bytes");
+
+        let recovered = unlock_vault_rebuild_sync_meta_internal(&state, pass.clone())?;
+        assert_eq!(recovered.status, "unlocked");
+        let archived_count = fs::read_dir(&temp_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("sync_meta.enc.corrupt.")
+            })
+            .count();
+        assert_eq!(archived_count, 1);
+
+        let new_meta_bytes = fs::read(&meta_path)?;
+        assert_eq!(
+            foliokey_core::sync_meta_cipher_version(&new_meta_bytes),
+            Some(foliokey_core::SYNC_META_CIPHER_VERSION_V2)
+        );
+
+        let _ = state.lock_internal()?;
+        let relogin = unlock_with_password_internal(&state, pass, None, false)?;
+        assert_eq!(relogin.status, "unlocked");
+
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }

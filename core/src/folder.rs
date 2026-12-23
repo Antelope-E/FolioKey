@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::VaultDb;
 
+/// Maximum hierarchical folder nesting depth permitted across parsing and mutation.
+pub const MAX_FOLDER_DEPTH: usize = 16;
+
 /// Options controlling how [`build_folder_tree_with_options`] merges and sorts folder nodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FolderTreeOptions {
@@ -24,46 +27,56 @@ pub struct FolderNode {
 impl FolderNode {
     /// Returns the total number of entry references in this node and all descendant nodes.
     pub fn total_entry_count(&self) -> usize {
-        self.entry_uuids.len()
-            + self
-                .children
-                .iter()
-                .map(FolderNode::total_entry_count)
-                .sum::<usize>()
+        let mut total = 0usize;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(node.entry_uuids.len());
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        total
     }
 
     /// Collects all unique entry UUIDs across this node and all descendant nodes in traversal order.
     pub fn collect_unique_entry_uuids(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        self.collect_unique_into(&mut seen, &mut out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            for uuid in &node.entry_uuids {
+                if seen.insert(uuid.as_str()) {
+                    out.push(uuid.clone());
+                }
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
         out
     }
 
     /// Returns the count of deduplicated entry UUIDs across this node and all descendant nodes.
     pub fn unique_entry_count(&self) -> usize {
         let mut seen = HashSet::new();
-        self.count_unique_into(&mut seen);
-        seen.len()
-    }
-
-    fn collect_unique_into<'a>(&'a self, seen: &mut HashSet<&'a str>, out: &mut Vec<String>) {
-        for uuid in &self.entry_uuids {
-            if seen.insert(uuid.as_str()) {
-                out.push(uuid.clone());
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            for uuid in &node.entry_uuids {
+                seen.insert(uuid.as_str());
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
             }
         }
-        for child in &self.children {
-            child.collect_unique_into(seen, out);
-        }
+        seen.len()
     }
+}
 
-    fn count_unique_into<'a>(&'a self, seen: &mut HashSet<&'a str>) {
-        for uuid in &self.entry_uuids {
-            seen.insert(uuid.as_str());
-        }
-        for child in &self.children {
-            child.count_unique_into(seen);
+impl Drop for FolderNode {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
         }
     }
 }
@@ -107,12 +120,42 @@ impl FolderTree {
     }
 }
 
-/// Splits a DB v3 group name on `/` and removes empty or whitespace-only segments.
+/// Normalizes a DB v3 group name by trimming `/`-separated segments and dropping empty segments
+/// **without** truncating nesting depth. Use this for lossless deduplication and import keys;
+/// use [`parse_group_path`] when building depth-bounded folder trees.
+pub fn normalize_group_path_lossless(raw_name: &str) -> String {
+    let mut out = String::new();
+    for segment in raw_name.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
+/// Counts non-empty trimmed `/`-separated segments, saturating at `MAX_FOLDER_DEPTH + 1`.
+pub fn group_path_depth(raw_name: &str) -> usize {
+    raw_name
+        .split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .take(MAX_FOLDER_DEPTH + 1)
+        .count()
+}
+
+pub(crate) fn group_path_depth_exceeds_max(raw_name: &str) -> bool {
+    group_path_depth(raw_name) > MAX_FOLDER_DEPTH
+}
+
+/// Splits a DB v3 group name on `/`, removes empty or whitespace-only segments, and truncates
+/// deeply nested paths to [`MAX_FOLDER_DEPTH`] to prevent memory amplification or deep trees.
 pub fn parse_group_path(raw_name: &str) -> Vec<String> {
     raw_name
         .split('/')
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
+        .take(MAX_FOLDER_DEPTH)
         .map(str::to_owned)
         .collect()
 }
@@ -147,7 +190,9 @@ impl BuilderNode {
                 BuilderNode {
                     name: segment.clone(),
                     full_path,
-                    ..Default::default()
+                    group_uuids: Vec::new(),
+                    entry_uuids: Vec::new(),
+                    children: BTreeMap::new(),
                 }
             });
         }
@@ -155,26 +200,71 @@ impl BuilderNode {
         current
     }
 
-    fn into_folder_nodes(self) -> Vec<FolderNode> {
-        self.children
-            .into_values()
-            .map(|child| FolderNode {
-                name: child.name,
-                full_path: child.full_path,
-                group_uuids: child.group_uuids,
-                entry_uuids: child.entry_uuids,
-                children: child.children.into_values().map(Self::build_node).collect(),
-            })
-            .collect()
-    }
+    fn into_folder_nodes(mut self) -> Vec<FolderNode> {
+        enum BuildFrame {
+            Enter(BuilderNode),
+            Assemble {
+                name: String,
+                full_path: String,
+                group_uuids: Vec<String>,
+                entry_uuids: Vec<String>,
+                child_count: usize,
+            },
+        }
 
-    fn build_node(node: BuilderNode) -> FolderNode {
-        FolderNode {
-            name: node.name,
-            full_path: node.full_path,
-            group_uuids: node.group_uuids,
-            entry_uuids: node.entry_uuids,
-            children: node.children.into_values().map(Self::build_node).collect(),
+        let root_children = std::mem::take(&mut self.children);
+        let root_count = root_children.len();
+        let mut stack: Vec<BuildFrame> = Vec::with_capacity(root_count);
+        for child in root_children.into_values().rev() {
+            stack.push(BuildFrame::Enter(child));
+        }
+
+        let mut results: Vec<FolderNode> = Vec::with_capacity(root_count);
+        while let Some(frame) = stack.pop() {
+            match frame {
+                BuildFrame::Enter(mut node) => {
+                    let children = std::mem::take(&mut node.children);
+                    let child_count = children.len();
+                    stack.push(BuildFrame::Assemble {
+                        name: std::mem::take(&mut node.name),
+                        full_path: std::mem::take(&mut node.full_path),
+                        group_uuids: std::mem::take(&mut node.group_uuids),
+                        entry_uuids: std::mem::take(&mut node.entry_uuids),
+                        child_count,
+                    });
+                    for child in children.into_values().rev() {
+                        stack.push(BuildFrame::Enter(child));
+                    }
+                }
+                BuildFrame::Assemble {
+                    name,
+                    full_path,
+                    group_uuids,
+                    entry_uuids,
+                    child_count,
+                } => {
+                    let start = results.len().saturating_sub(child_count);
+                    let children = results.split_off(start);
+                    results.push(FolderNode {
+                        name,
+                        full_path,
+                        group_uuids,
+                        entry_uuids,
+                        children,
+                    });
+                }
+            }
+        }
+
+        results
+    }
+}
+
+impl Drop for BuilderNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<BuilderNode> = std::mem::take(&mut self.children).into_values().collect();
+        while let Some(mut node) = stack.pop() {
+            stack.extend(std::mem::take(&mut node.children).into_values());
         }
     }
 }

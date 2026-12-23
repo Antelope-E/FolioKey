@@ -215,7 +215,7 @@ object UpdateChecker {
                 val name = asset.optString("name", "").trim()
                 val lowerName = name.lowercase(Locale.ROOT)
                 val downloadUrl = asset.optString("browser_download_url", "").trim()
-                    .takeIf { isAllowedGitHubUrl(it) }
+                    .takeIf { isAllowedGitHubDownloadUrl(it) }
                 val sizeVal = asset.optLong("size", -1L).takeIf { it > 0L }
                 val sha256 = parseSha256Digest(asset.optString("digest", ""))
 
@@ -303,6 +303,15 @@ object UpdateChecker {
             ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
         }
         return if (validHex) s.lowercase(Locale.ROOT) else null
+    }
+
+    internal fun isAllowedGitHubDownloadUrl(raw: String?): Boolean {
+        if (raw == null || !isAllowedGitHubUrl(raw)) return false
+        val downloadPrefix = "$REPO_HOME_URL/releases/download/"
+        if (!raw.startsWith(downloadPrefix)) return false
+        val tail = raw.removePrefix(downloadPrefix)
+        val segments = tail.split('/')
+        return segments.size >= 2 && segments.all { it.isNotEmpty() }
     }
 
     internal fun isAllowedGitHubUrl(raw: String?): Boolean {

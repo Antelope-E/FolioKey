@@ -8,19 +8,85 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-core-ffi:
-    name: Rust Core & FFI Tests
+    name: Rust Core & FFI
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run core and FFI tests
-        run: cargo test -p foliokey-core -p foliokey-ffi
+        run: cargo test --locked -p foliokey-core -p foliokey-ffi
+
+      - name: Run clippy on core and FFI
+        run: cargo clippy --locked -p foliokey-core -p foliokey-ffi --all-targets -- -D warnings
+
+  desktop-windows:
+    name: Windows Desktop & Workspace
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Run clippy on desktop
+        run: cargo clippy --locked -p foliokey-desktop --all-targets -- -D warnings
+
+  android-kotlin:
+    name: Android Kotlin & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure gradlew is executable
+        run: chmod +x android/gradlew
+
+      - name: Compile Kotlin and run lintDebug
+        working-directory: android
+        run: ./gradlew compileDebugKotlin compileReleaseKotlin lintDebug -PallowDebugSigningForRelease=true

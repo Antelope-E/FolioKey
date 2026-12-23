@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dpapi;
-use crate::error::AppResult;
-use crate::storage::atomic_write;
+use crate::error::{AppError, AppResult};
+use crate::storage::{atomic_write, read_file_bounded_io, BoundedReadError};
 
 pub const SYNC_PEERS_FILE: &str = "sync_peers.dpapi";
+pub const MAX_TRUSTED_PEERS: usize = 32;
+const MAX_SYNC_PEERS_FILE_BYTES: u64 = 1024 * 1024;
 const SYNC_PEERS_DPAPI_ENTROPY: &[u8] = b"FolioKey.SyncPeers.v1";
 const SYNC_PEERS_SCHEMA_VERSION: u32 = 1;
 
@@ -114,7 +116,10 @@ impl Default for StoredPeersEnvelope {
 }
 
 fn archive_corrupt_peers_file(path: &Path, reason: &str) {
-    eprintln!("FolioKey warning: {SYNC_PEERS_FILE} {reason}; archiving corrupt file");
+    eprintln!(
+        "FolioKey warning: {SYNC_PEERS_FILE} {}; archiving corrupt file",
+        crate::sanitize_crash_text(reason)
+    );
     let ts = crate::state::now_unix();
     let Some(parent) = path.parent() else {
         let _ = fs::remove_file(path);
@@ -153,17 +158,24 @@ impl Write for CountingWriter {
     }
 }
 
+/// Loads paired peer records from `sync_peers.dpapi`.
+///
+/// Transient filesystem I/O errors (such as `PermissionDenied` or antivirus file locks) are
+/// returned directly as `Err` without archiving or overwriting the original file. Only actual
+/// ciphertext/JSON/schema corruption triggers archival recovery.
 pub fn load_peers(data_dir: &Path) -> AppResult<Vec<TrustedPeerRecord>> {
     let path = sync_peers_path(data_dir);
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let cipher = match fs::read(&path) {
+    let cipher = match read_file_bounded_io(&path, MAX_SYNC_PEERS_FILE_BYTES) {
         Ok(bytes) => bytes,
-        Err(err) => {
-            archive_corrupt_peers_file(&path, &format!("read failed: {err}"));
+        Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+        Err(BoundedReadError::TooLarge) => {
+            archive_corrupt_peers_file(&path, "exceeds 1 MiB limit");
             return Ok(Vec::new());
         }
+        Err(BoundedReadError::NotAFile) => {
+            return Err(AppError::Io("可信设备文件异常".to_owned()));
+        }
+        Err(BoundedReadError::Io(err)) => return Err(err.into()),
     };
     if cipher.is_empty() {
         archive_corrupt_peers_file(&path, "is empty");
@@ -184,10 +196,7 @@ pub fn load_peers(data_dir: &Path) -> AppResult<Vec<TrustedPeerRecord>> {
         }
     };
     if envelope.version != SYNC_PEERS_SCHEMA_VERSION {
-        archive_corrupt_peers_file(
-            &path,
-            &format!("unsupported version {}", envelope.version),
-        );
+        archive_corrupt_peers_file(&path, &format!("unsupported version {}", envelope.version));
         return Ok(Vec::new());
     }
     Ok(envelope
@@ -229,21 +238,27 @@ pub fn find_peer_by_id<'a>(
     peers: &'a [TrustedPeerRecord],
     peer_device_id: &str,
 ) -> Option<&'a TrustedPeerRecord> {
-    peers
-        .iter()
-        .find(|p| p.peer_device_id == peer_device_id)
+    peers.iter().find(|p| p.peer_device_id == peer_device_id)
 }
 
-pub fn upsert_peer_in_list(peers: &mut Vec<TrustedPeerRecord>, record: TrustedPeerRecord) -> bool {
+pub fn upsert_peer_in_list(
+    peers: &mut Vec<TrustedPeerRecord>,
+    record: TrustedPeerRecord,
+) -> AppResult<bool> {
     if let Some(existing) = peers
         .iter_mut()
         .find(|p| p.peer_device_id == record.peer_device_id)
     {
         *existing = record;
-        true
+        Ok(true)
     } else {
+        if peers.len() >= MAX_TRUSTED_PEERS {
+            return Err(AppError::InvalidInput(format!(
+                "已配对设备数量已达上限（最多 {MAX_TRUSTED_PEERS} 台）"
+            )));
+        }
         peers.push(record);
-        false
+        Ok(false)
     }
 }
 
@@ -252,7 +267,7 @@ pub fn upsert_peer(
     record: TrustedPeerRecord,
 ) -> AppResult<(bool, Vec<TrustedPeerRecord>)> {
     let mut peers = load_peers(data_dir)?;
-    let repaired = upsert_peer_in_list(&mut peers, record);
+    let repaired = upsert_peer_in_list(&mut peers, record)?;
     save_peers(data_dir, &peers)?;
     Ok((repaired, peers))
 }
@@ -277,7 +292,10 @@ pub fn update_last_synced(
     Ok(updated_dto)
 }
 
-pub fn remove_peer(data_dir: &Path, peer_device_id: &str) -> AppResult<(bool, Vec<TrustedPeerRecord>)> {
+pub fn remove_peer(
+    data_dir: &Path,
+    peer_device_id: &str,
+) -> AppResult<(bool, Vec<TrustedPeerRecord>)> {
     let mut peers = load_peers(data_dir)?;
     let before = peers.len();
     peers.retain(|p| p.peer_device_id != peer_device_id);
@@ -291,7 +309,6 @@ pub fn remove_peer(data_dir: &Path, peer_device_id: &str) -> AppResult<(bool, Ve
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::error::AppError;
 
     fn sample_peer(id: &str, name: &str, key_byte: u8, ts: u64) -> TrustedPeerRecord {
         TrustedPeerRecord {
@@ -316,13 +333,12 @@ mod tests {
         let (repaired2, _) = upsert_peer(&temp_dir, sample_peer("mob-2", "iPhone", 0x22, 1010))?;
         assert!(!repaired2);
 
-        // Ciphertext on disk must never use quick-unlock's entropy or contain raw JSON/link_key.
         let disk_cipher = fs::read(sync_peers_path(&temp_dir))?;
         assert!(dpapi::unprotect_bytes(&disk_cipher).is_err());
         assert!(!disk_cipher.windows(5).any(|w| w == b"Pixel"));
 
-        // Overwrite mob-1 with refreshed link key & name.
-        let (repaired3, _) = upsert_peer(&temp_dir, sample_peer("mob-1", "Pixel 9 Pro", 0x33, 1050))?;
+        let (repaired3, _) =
+            upsert_peer(&temp_dir, sample_peer("mob-1", "Pixel 9 Pro", 0x33, 1050))?;
         assert!(repaired3);
         let loaded = load_peers(&temp_dir)?;
         assert_eq!(loaded.len(), 2);
@@ -331,15 +347,11 @@ mod tests {
         assert_eq!(p1.peer_device_name, "Pixel 9 Pro");
         assert_eq!(*p1.link_key, [0x33; SYNC_KEY_LEN]);
 
-        // Verify DTO redaction (no link_key key/value ever serialized).
         let dto_json = serde_json::to_string(&TrustedPeerDto::from(p1))?;
         assert!(!dto_json.contains("link_key"));
 
         let updated = update_last_synced(&temp_dir, "mob-1", 2000)?;
-        assert_eq!(
-            updated.and_then(|d| d.last_synced_at_unix),
-            Some(2000)
-        );
+        assert_eq!(updated.and_then(|d| d.last_synced_at_unix), Some(2000));
 
         let (removed, remaining) = remove_peer(&temp_dir, "mob-2")?;
         assert!(removed);
@@ -352,8 +364,10 @@ mod tests {
 
     #[test]
     fn corrupt_sync_peers_file_archives_and_recovers_cleanly() -> AppResult<()> {
-        let temp_dir =
-            std::env::temp_dir().join(format!("foliokey_sync_peers_corrupt_{}", uuid::Uuid::new_v4()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "foliokey_sync_peers_corrupt_{}",
+            uuid::Uuid::new_v4()
+        ));
         fs::create_dir_all(&temp_dir)?;
 
         let path = sync_peers_path(&temp_dir);
@@ -380,6 +394,42 @@ mod tests {
         assert_eq!(load_peers(&temp_dir)?.len(), 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn load_peers_preserves_file_on_transient_io_error() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_sync_peers_io_{}", uuid::Uuid::new_v4()));
+        // Creating a directory at `sync_peers.dpapi` causes `fs::read` to fail with a non-NotFound I/O error.
+        let path = sync_peers_path(&temp_dir);
+        fs::create_dir_all(&path)?;
+
+        assert!(load_peers(&temp_dir).is_err());
+        assert!(path.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_peer_enforces_max_trusted_peers_limit() -> AppResult<()> {
+        let mut peers = Vec::new();
+        for i in 0..MAX_TRUSTED_PEERS {
+            let repaired = upsert_peer_in_list(
+                &mut peers,
+                sample_peer(&format!("peer-{i}"), "Phone", i as u8, 1000),
+            )?;
+            assert!(!repaired);
+        }
+        assert_eq!(peers.len(), MAX_TRUSTED_PEERS);
+
+        // Adding a 33rd unique device must fail.
+        assert!(upsert_peer_in_list(&mut peers, sample_peer("peer-overflow", "Extra", 0xFF, 2000))
+            .is_err());
+
+        // Re-pairing an existing peer must still succeed.
+        assert!(upsert_peer_in_list(&mut peers, sample_peer("peer-0", "Phone Updated", 0x99, 2001))?);
         Ok(())
     }
 }

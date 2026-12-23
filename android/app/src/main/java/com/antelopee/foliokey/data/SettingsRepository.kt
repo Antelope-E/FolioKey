@@ -23,6 +23,12 @@ private val Context.settingsDataStore by preferencesDataStore(
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
 )
 
+data class PendingClipboardClearRecord(
+    val label: String,
+    val clipTimestamp: Long,
+    val deadlineEpochMs: Long,
+)
+
 class SettingsRepository(private val context: Context) {
 
     private val safeData: Flow<Preferences> = context.settingsDataStore.data.catch { err ->
@@ -167,6 +173,35 @@ class SettingsRepository(private val context: Context) {
         updatePref(KEY_LAST_UPDATE_CHECK_EPOCH_MS, epochMs.coerceAtLeast(0L))
     }
 
+    suspend fun readPendingClipboardClear(): PendingClipboardClearRecord? {
+        val prefs = safeData.first()
+        val label = prefs[KEY_CLIP_CLEAR_LABEL]?.takeIf { it.isNotBlank() } ?: return null
+        val deadline = prefs[KEY_CLIP_CLEAR_DEADLINE_MS] ?: return null
+        if (deadline <= 0L) return null
+        val timestamp = prefs[KEY_CLIP_CLEAR_TIMESTAMP] ?: -1L
+        return PendingClipboardClearRecord(
+            label = label,
+            clipTimestamp = timestamp,
+            deadlineEpochMs = deadline,
+        )
+    }
+
+    suspend fun savePendingClipboardClear(record: PendingClipboardClearRecord) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_CLIP_CLEAR_LABEL] = record.label
+            prefs[KEY_CLIP_CLEAR_TIMESTAMP] = record.clipTimestamp
+            prefs[KEY_CLIP_CLEAR_DEADLINE_MS] = record.deadlineEpochMs
+        }
+    }
+
+    suspend fun clearPendingClipboardClear() {
+        context.settingsDataStore.edit { prefs ->
+            prefs.remove(KEY_CLIP_CLEAR_LABEL)
+            prefs.remove(KEY_CLIP_CLEAR_TIMESTAMP)
+            prefs.remove(KEY_CLIP_CLEAR_DEADLINE_MS)
+        }
+    }
+
     suspend fun setOrders(
         entryOrder: List<String>? = null,
         folderOrder: Map<String, List<String>>? = null,
@@ -213,6 +248,9 @@ class SettingsRepository(private val context: Context) {
         private val KEY_FOLDER_ORDER = stringPreferencesKey("folder_order")
         private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         private val KEY_LAST_UPDATE_CHECK_EPOCH_MS = longPreferencesKey("last_update_check_epoch_ms")
+        private val KEY_CLIP_CLEAR_LABEL = stringPreferencesKey("clip_clear_label")
+        private val KEY_CLIP_CLEAR_TIMESTAMP = longPreferencesKey("clip_clear_timestamp")
+        private val KEY_CLIP_CLEAR_DEADLINE_MS = longPreferencesKey("clip_clear_deadline_ms")
 
         fun defaultLocalDeviceName(): String {
             val manufacturer = Build.MANUFACTURER?.trim().orEmpty()

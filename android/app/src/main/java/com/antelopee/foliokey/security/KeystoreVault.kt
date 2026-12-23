@@ -18,11 +18,33 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+sealed interface KeystoreReadResult {
+    data object Missing : KeystoreReadResult
+    data class Ok(val bytes: ByteArray) : KeystoreReadResult
+    data object PermanentlyCorrupted : KeystoreReadResult
+    data class TransientError(val causeName: String) : KeystoreReadResult
+}
+
+sealed interface QuickUnlockPrepareResult {
+    data object Missing : QuickUnlockPrepareResult
+    data class Ready(val cipher: Cipher, val ciphertext: ByteArray) : QuickUnlockPrepareResult
+    data object PermanentlyInvalidated : QuickUnlockPrepareResult
+    data class TransientError(val causeName: String) : QuickUnlockPrepareResult
+}
+
+sealed interface QuickUnlockDecryptResult {
+    data class Ok(val bytes: ByteArray) : QuickUnlockDecryptResult
+    data object PermanentlyCorrupted : QuickUnlockDecryptResult
+    data class TransientError(val causeName: String) : QuickUnlockDecryptResult
+}
+
 /**
  * Hardware/AndroidKeyStore-backed AES-256-GCM envelope storage for sensitive client secrets.
  *
  * Uses `foliokey_quick_unlock_v2` bound to BIOMETRIC_STRONG via BiometricPrompt.CryptoObject
  * and uses `foliokey_sync_peers_v1` to encrypt paired LAN sync peer credentials.
+ * Distinguishes permanent key invalidation / AEAD tampering from transient Keystore failures so
+ * transient OEM daemon glitches never delete aliases or archive valid encrypted blobs.
  */
 class KeystoreVault(context: Context) {
 
@@ -51,6 +73,10 @@ class KeystoreVault(context: Context) {
         quickUnlockFile.isFile && quickUnlockFile.length() > HEADER_SIZE
     }
 
+    fun hasSyncPeersFile(): Boolean = synchronized(ioLock) {
+        syncPeersFile.isFile && syncPeersFile.length() > HEADER_SIZE
+    }
+
     fun clearQuickUnlockSecret() {
         synchronized(ioLock) {
             if (quickUnlockFile.exists()) {
@@ -62,7 +88,8 @@ class KeystoreVault(context: Context) {
 
     /**
      * Prepares an ENCRYPT_MODE Cipher backed by the BIOMETRIC_STRONG-bound v2 key.
-     * Re-creates the key automatically if an older key was invalidated by biometric enrollment.
+     * Re-creates the key ONLY when permanently invalidated by biometric enrollment changes;
+     * transient ProviderException / KeyStoreException errors are propagated untouched.
      */
     fun prepareQuickUnlockEncryptCipher(): Cipher = synchronized(ioLock) {
         try {
@@ -70,23 +97,15 @@ class KeystoreVault(context: Context) {
             Cipher.getInstance(TRANSFORMATION).apply {
                 init(Cipher.ENCRYPT_MODE, secretKey)
             }
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            val freshKey = generateBiometricBoundKey(ALIAS_QUICK_UNLOCK)
-            Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, freshKey)
-            }
-        } catch (_: GeneralSecurityException) {
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            val freshKey = generateBiometricBoundKey(ALIAS_QUICK_UNLOCK)
-            Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, freshKey)
-            }
-        } catch (_: ProviderException) {
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            val freshKey = generateBiometricBoundKey(ALIAS_QUICK_UNLOCK)
-            Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, freshKey)
+        } catch (t: Throwable) {
+            if (containsPermanentInvalidation(t) && !isExplicitTransientKeystoreError(t)) {
+                deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
+                val freshKey = generateBiometricBoundKey(ALIAS_QUICK_UNLOCK)
+                Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, freshKey)
+                }
+            } else {
+                throw t
             }
         }
     }
@@ -112,71 +131,74 @@ class KeystoreVault(context: Context) {
 
     /**
      * Reads `quick_unlock_v2.bin` and initializes a DECRYPT_MODE Cipher for BiometricPrompt.CryptoObject.
-     * Returns null (and archives `.corrupt`) if missing, malformed, or invalidated.
+     * Archives `.corrupt` / deletes the alias ONLY on structural corruption, missing key, or permanent
+     * invalidation; transient IO/Keystore failures preserve both the file and alias untouched.
      */
-    fun prepareQuickUnlockDecryptCipher(): Pair<Cipher, ByteArray>? = synchronized(ioLock) {
+    fun prepareQuickUnlockDecryptCipher(): QuickUnlockPrepareResult = synchronized(ioLock) {
         if (!quickUnlockFile.isFile) {
-            return@synchronized null
+            return@synchronized QuickUnlockPrepareResult.Missing
+        }
+        val raw = try {
+            quickUnlockFile.readBytes()
+        } catch (_: IOException) {
+            return@synchronized QuickUnlockPrepareResult.TransientError("IOException")
         }
         try {
-            val raw = quickUnlockFile.readBytes()
             if (raw.size <= HEADER_SIZE || raw[0] != FORMAT_VERSION_V2) {
                 archiveCorruptFile(quickUnlockFile)
-                return@synchronized null
+                return@synchronized QuickUnlockPrepareResult.PermanentlyInvalidated
             }
             val ivLen = raw[1].toInt() and 0xFF
             if (ivLen != IV_LEN_BYTES || raw.size <= 2 + ivLen) {
                 archiveCorruptFile(quickUnlockFile)
-                return@synchronized null
+                return@synchronized QuickUnlockPrepareResult.PermanentlyInvalidated
             }
             val iv = raw.copyOfRange(2, 2 + ivLen)
             val ciphertext = raw.copyOfRange(2 + ivLen, raw.size)
             val secretKey = getExistingAesGcmKey(ALIAS_QUICK_UNLOCK)
             if (secretKey == null) {
                 archiveCorruptFile(quickUnlockFile)
-                return@synchronized null
+                return@synchronized QuickUnlockPrepareResult.PermanentlyInvalidated
             }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher to ciphertext
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            archiveCorruptFile(quickUnlockFile)
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            null
-        } catch (_: ProviderException) {
-            archiveCorruptFile(quickUnlockFile)
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            null
-        } catch (_: GeneralSecurityException) {
-            archiveCorruptFile(quickUnlockFile)
-            deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            null
-        } catch (_: IOException) {
-            archiveCorruptFile(quickUnlockFile)
-            null
+            QuickUnlockPrepareResult.Ready(cipher, ciphertext)
+        } catch (t: Throwable) {
+            if (containsPermanentInvalidation(t) && !isExplicitTransientKeystoreError(t)) {
+                archiveCorruptFile(quickUnlockFile)
+                deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
+                QuickUnlockPrepareResult.PermanentlyInvalidated
+            } else {
+                QuickUnlockPrepareResult.TransientError(t.javaClass.simpleName)
+            }
+        } finally {
+            Arrays.fill(raw, 0.toByte())
         }
     }
 
-    fun decryptQuickUnlockWithAuthenticatedCipher(cipher: Cipher, ciphertext: ByteArray): ByteArray? {
+    fun decryptQuickUnlockWithAuthenticatedCipher(
+        cipher: Cipher,
+        ciphertext: ByteArray,
+    ): QuickUnlockDecryptResult {
         return try {
-            cipher.doFinal(ciphertext)
-        } catch (_: AEADBadTagException) {
-            synchronized(ioLock) {
-                archiveCorruptFile(quickUnlockFile)
+            QuickUnlockDecryptResult.Ok(cipher.doFinal(ciphertext))
+        } catch (t: Throwable) {
+            when {
+                containsAeadBadTag(t) -> {
+                    synchronized(ioLock) {
+                        archiveCorruptFile(quickUnlockFile)
+                    }
+                    QuickUnlockDecryptResult.PermanentlyCorrupted
+                }
+                containsPermanentInvalidation(t) && !isExplicitTransientKeystoreError(t) -> {
+                    synchronized(ioLock) {
+                        archiveCorruptFile(quickUnlockFile)
+                        deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
+                    }
+                    QuickUnlockDecryptResult.PermanentlyCorrupted
+                }
+                else -> QuickUnlockDecryptResult.TransientError(t.javaClass.simpleName)
             }
-            null
-        } catch (_: ProviderException) {
-            synchronized(ioLock) {
-                archiveCorruptFile(quickUnlockFile)
-                deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            }
-            null
-        } catch (_: GeneralSecurityException) {
-            synchronized(ioLock) {
-                archiveCorruptFile(quickUnlockFile)
-                deleteKeyStoreAlias(ALIAS_QUICK_UNLOCK)
-            }
-            null
         }
     }
 
@@ -185,7 +207,7 @@ class KeystoreVault(context: Context) {
         encryptAndWriteUnbound(ALIAS_SYNC_PEERS, syncPeersFile, payload)
     }
 
-    fun readSyncPeersBlob(): ByteArray? = decryptOrArchiveCorrupt(ALIAS_SYNC_PEERS, syncPeersFile)
+    fun readSyncPeersBlob(): KeystoreReadResult = decryptOrClassify(ALIAS_SYNC_PEERS, syncPeersFile)
 
     fun clearSyncPeersBlob() {
         synchronized(ioLock) {
@@ -219,50 +241,87 @@ class KeystoreVault(context: Context) {
         }
     }
 
-    private fun decryptOrArchiveCorrupt(alias: String, targetFile: File): ByteArray? = synchronized(ioLock) {
+    private fun decryptOrClassify(alias: String, targetFile: File): KeystoreReadResult = synchronized(ioLock) {
         if (!targetFile.isFile) {
-            return@synchronized null
+            return@synchronized KeystoreReadResult.Missing
+        }
+        val raw = try {
+            targetFile.readBytes()
+        } catch (_: IOException) {
+            return@synchronized KeystoreReadResult.TransientError("IOException")
         }
         try {
-            val raw = targetFile.readBytes()
             if (raw.size <= HEADER_SIZE || raw[0] != FORMAT_VERSION_V1) {
                 archiveCorruptFile(targetFile)
-                return@synchronized null
+                return@synchronized KeystoreReadResult.PermanentlyCorrupted
             }
             val ivLen = raw[1].toInt() and 0xFF
             if (ivLen != IV_LEN_BYTES || raw.size <= 2 + ivLen) {
                 archiveCorruptFile(targetFile)
-                return@synchronized null
+                return@synchronized KeystoreReadResult.PermanentlyCorrupted
             }
             val iv = raw.copyOfRange(2, 2 + ivLen)
             val ciphertext = raw.copyOfRange(2 + ivLen, raw.size)
             val secretKey = getExistingAesGcmKey(alias)
             if (secretKey == null) {
                 archiveCorruptFile(targetFile)
-                return@synchronized null
+                return@synchronized KeystoreReadResult.PermanentlyCorrupted
             }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(ciphertext)
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            archiveCorruptFile(targetFile)
-            deleteKeyStoreAlias(alias)
-            null
-        } catch (_: AEADBadTagException) {
-            archiveCorruptFile(targetFile)
-            null
-        } catch (_: ProviderException) {
-            archiveCorruptFile(targetFile)
-            deleteKeyStoreAlias(alias)
-            null
-        } catch (_: GeneralSecurityException) {
-            archiveCorruptFile(targetFile)
-            deleteKeyStoreAlias(alias)
-            null
-        } catch (_: IOException) {
-            archiveCorruptFile(targetFile)
-            null
+            KeystoreReadResult.Ok(cipher.doFinal(ciphertext))
+        } catch (t: Throwable) {
+            when {
+                containsAeadBadTag(t) -> {
+                    archiveCorruptFile(targetFile)
+                    KeystoreReadResult.PermanentlyCorrupted
+                }
+                containsPermanentInvalidation(t) && !isExplicitTransientKeystoreError(t) -> {
+                    archiveCorruptFile(targetFile)
+                    deleteKeyStoreAlias(alias)
+                    KeystoreReadResult.PermanentlyCorrupted
+                }
+                else -> KeystoreReadResult.TransientError(t.javaClass.simpleName)
+            }
+        } finally {
+            Arrays.fill(raw, 0.toByte())
         }
+    }
+
+    private fun containsPermanentInvalidation(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < MAX_CAUSE_DEPTH) {
+            if (cur is KeyPermanentlyInvalidatedException) return true
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
+
+    private fun containsAeadBadTag(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < MAX_CAUSE_DEPTH) {
+            if (cur is AEADBadTagException) return true
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
+
+    private fun isExplicitTransientKeystoreError(t: Throwable): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < MAX_CAUSE_DEPTH) {
+            if (cur is android.security.KeyStoreException && cur.isTransientFailure()) {
+                return true
+            }
+            cur = cur.cause
+            depth += 1
+        }
+        return false
     }
 
     private fun writeBytesAtomically(targetFile: File, data: ByteArray) {
@@ -370,5 +429,6 @@ class KeystoreVault(context: Context) {
         private const val FORMAT_VERSION_V1: Byte = 1
         private const val FORMAT_VERSION_V2: Byte = 2
         private const val HEADER_SIZE = 2 + IV_LEN_BYTES
+        private const val MAX_CAUSE_DEPTH = 6
     }
 }

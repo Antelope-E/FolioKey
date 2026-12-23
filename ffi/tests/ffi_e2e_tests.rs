@@ -10,19 +10,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use foliokey_core::{
-    decode_handshake_header, encode_handshake_frame, read_frame_body_len, server_accept_signal,
-    server_accept_sync, server_handle_pair_init, HandshakeErrorBody, OtpInfo, OtpSecret,
-    PairInitMessage, PairingPayload, SyncAckPayload, SyncFrameType, SyncInitMessage,
-    SyncSnapshotEnvelope, SyncTriggerPayload, VaultEntry, VaultSession,
+    decode_handshake_header, decrypt_aegis_vault, decrypt_sync_meta, encrypt_aegis_vault,
+    encode_handshake_frame, hkdf_sha256_expand, hkdf_sha256_extract, read_frame_body_len,
+    server_accept_signal, server_accept_sync, server_handle_pair_init, sync_meta_cipher_version,
+    HandshakeErrorBody, MasterKey, OtpInfo, OtpSecret, PairInitMessage, PairingPayload,
+    SyncAckPayload, SyncFrameType, SyncInitMessage, SyncMeta, SyncSnapshotEnvelope,
+    SyncTriggerPayload, VaultDb, VaultEntry, VaultSession, AEGIS_DB_VERSION,
     DEFAULT_MAX_CLOCK_SKEW_SECS, HANDSHAKE_HEADER_LEN, MAX_SIGNAL_FRAME_BYTES,
     MSG_HANDSHAKE_ERROR, MSG_PAIR_INIT, MSG_PAIR_RESPONSE, MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT,
-    MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_KEY_LEN, SYNC_PROTOCOL_VERSION,
+    MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_KEY_LEN, SYNC_META_CIPHER_VERSION_V1,
+    SYNC_META_CIPHER_VERSION_V2, SYNC_PROTOCOL_VERSION,
 };
-use foliokey_ffi::storage::backups_dir_path;
+use foliokey_ffi::storage::{
+    backups_dir_path, sweep_stale_tmp_files, sync_meta_file_path, vault_file_path,
+};
+use foliokey_ffi::sync_client::{
+    execute_pairing_with_deadline, execute_sync_exchange_with_clock, SignalConnection,
+};
 use foliokey_ffi::{
     pair_with_desktop, parse_otpauth_uri_preview, parse_pairing_uri, vault_exists,
-    FfiDeleteFolderMode, FfiEntryInput, FfiError, FfiFolderOrderBucket, FfiOtpType, FfiSignalClient,
-    FfiSignalEvent, FolioKeySession,
+    FfiDeleteFolderMode, FfiEntryInput, FfiError, FfiFolderOrderBucket, FfiOtpSnapshot,
+    FfiOtpType, FfiPairedPeerResult, FfiQrMatrix, FfiSignalClient, FfiSignalEvent,
+    FolioKeySession,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -1120,7 +1129,70 @@ fn ffi_vault_import_and_open_deduplicate_entry_uuids() {
     }))
     .expect("serialize dup json");
 
-    fs::write(temp.path.join("vault.aegis.json"), &dup_json).expect("write vault");
+    // open_vault must reject plaintext local vaults and empty passwords.
+    fs::write(vault_file_path(&temp.path), &dup_json).expect("write plaintext vault");
+    assert!(matches!(
+        FolioKeySession::open_vault(data_dir.clone(), "AnyPass!123".to_owned(), "android-dup".to_owned()),
+        Err(FfiError::CryptoError { .. })
+    ));
+    assert!(matches!(
+        FolioKeySession::open_vault(data_dir.clone(), String::new(), "android-dup".to_owned()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    // Encrypt the duplicate-UUID vault before opening locally.
+    let dup_db = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: Vec::new(),
+        entries: vec![
+            VaultEntry {
+                entry_type: "totp".to_owned(),
+                uuid: dup_uuid.to_owned(),
+                name: "entry-first".to_owned(),
+                issuer: "DupSvc".to_owned(),
+                note: String::new(),
+                favorite: false,
+                icon: None,
+                icon_mime: None,
+                info: OtpInfo {
+                    secret: OtpSecret::from("JBSWY3DPEHPK3PXP"),
+                    algo: "SHA1".to_owned(),
+                    digits: 6,
+                    period: Some(30),
+                    counter: None,
+                    pin: None,
+                    extra: BTreeMap::new(),
+                },
+                groups: Vec::new(),
+                extra: BTreeMap::new(),
+            },
+            VaultEntry {
+                entry_type: "totp".to_owned(),
+                uuid: dup_uuid.to_owned(),
+                name: "entry-second".to_owned(),
+                issuer: "DupSvc".to_owned(),
+                note: String::new(),
+                favorite: false,
+                icon: None,
+                icon_mime: None,
+                info: OtpInfo {
+                    secret: OtpSecret::from("JBSWY3DPEHPK3PXP"),
+                    algo: "SHA1".to_owned(),
+                    digits: 6,
+                    period: Some(30),
+                    counter: None,
+                    pin: None,
+                    extra: BTreeMap::new(),
+                },
+                groups: Vec::new(),
+                extra: BTreeMap::new(),
+            },
+        ],
+        extra: BTreeMap::new(),
+    };
+    let enc_dup = encrypt_aegis_vault(&dup_db, "AnyPass!123").expect("encrypt dup vault");
+    fs::write(vault_file_path(&temp.path), &enc_dup).expect("write encrypted vault");
+
     let opened = FolioKeySession::open_vault(
         data_dir.clone(),
         "AnyPass!123".to_owned(),
@@ -1133,6 +1205,20 @@ fn ffi_vault_import_and_open_deduplicate_entry_uuids() {
     let opened_ids: HashSet<&str> = opened_entries.iter().map(|e| e.uuid.as_str()).collect();
     assert_eq!(opened_ids.len(), 2);
 
+    // import_aegis_json enforces encryption-state / password consistency.
+    assert!(matches!(
+        opened.import_aegis_json(dup_json.clone(), Some("unexpected-pw".to_owned()), false),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        opened.import_aegis_json(enc_dup.clone(), None, false),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        opened.import_aegis_json(enc_dup, Some(String::new()), false),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
     let imp = opened
         .import_aegis_json(dup_json, None, false)
         .expect("import dup vault");
@@ -1142,4 +1228,602 @@ fn ffi_vault_import_and_open_deduplicate_entry_uuids() {
     assert_eq!(after_entries.len(), 3);
     let after_ids: HashSet<&str> = after_entries.iter().map(|e| e.uuid.as_str()).collect();
     assert_eq!(after_ids.len(), 3);
+}
+
+#[test]
+fn ffi_fksm_v1_migration_tamper_rejection_and_change_password_rollback() {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+
+    let temp = TempDirGuard::new("fksm_rollback");
+    let data_dir = temp.path_str();
+    let old_pw = "OldMaster!123";
+    let new_pw = "NewMaster!456";
+
+    let session =
+        FolioKeySession::create_new_vault(data_dir.clone(), old_pw.to_owned(), "android-sec".to_owned())
+            .expect("create vault");
+    let added = session
+        .add_entry(FfiEntryInput {
+            otp_type: FfiOtpType::Totp,
+            name: "alice".to_owned(),
+            issuer: "SecTest".to_owned(),
+            secret: Some("JBSWY3DPEHPK3PXP".to_owned()),
+            note: "note".to_owned(),
+            favorite: false,
+            groups: vec![],
+            digits: Some(6),
+            period: Some(30),
+            counter: None,
+            algorithm: Some("SHA1".to_owned()),
+        })
+        .expect("add entry");
+    session
+        .set_entry_order(vec![added.uuid.clone()], 1_700_000_010)
+        .expect("set order");
+
+    // Verify sync_meta.enc was written as FKSM\x02.
+    let meta_v2_bytes = fs::read(sync_meta_file_path(&temp.path)).expect("read v2 meta");
+    assert_eq!(sync_meta_cipher_version(&meta_v2_bytes), Some(SYNC_META_CIPHER_VERSION_V2));
+    session.lock();
+
+    // Flip 1 byte in FKSM\x02 sync_meta.enc -> open_vault must return SyncMetaCorrupted.
+    let mut tampered = meta_v2_bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    fs::write(sync_meta_file_path(&temp.path), &tampered).expect("write tampered meta");
+    assert!(matches!(
+        FolioKeySession::open_vault(data_dir.clone(), old_pw.to_owned(), "android-sec".to_owned()),
+        Err(FfiError::SyncMetaCorrupted { .. })
+    ));
+
+    // open_vault_rebuild_sync_meta rejects wrong password WITHOUT archiving sync_meta.enc.
+    assert!(matches!(
+        FolioKeySession::open_vault_rebuild_sync_meta(
+            data_dir.clone(),
+            "WrongPass!999".to_owned(),
+            "android-sec".to_owned(),
+        ),
+        Err(FfiError::InvalidPassword)
+    ));
+    assert!(sync_meta_file_path(&temp.path).is_file());
+
+    // Right password archives corrupt file to sync_meta.enc.corrupt.* and rebuilds FKSM\x02.
+    let rebuilt = FolioKeySession::open_vault_rebuild_sync_meta(
+        data_dir.clone(),
+        old_pw.to_owned(),
+        "android-sec".to_owned(),
+    )
+    .expect("rebuild sync meta");
+    assert_eq!(rebuilt.list_entries().expect("list rebuilt").len(), 1);
+    let archived_exists = fs::read_dir(&temp.path)
+        .expect("read data dir")
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("sync_meta.enc.corrupt."))
+        });
+    assert!(archived_exists, "corrupt sync_meta.enc must be archived");
+    let rebuilt_meta_bytes = fs::read(sync_meta_file_path(&temp.path)).expect("read rebuilt meta");
+    assert_eq!(sync_meta_cipher_version(&rebuilt_meta_bytes), Some(SYNC_META_CIPHER_VERSION_V2));
+    rebuilt.lock();
+
+    // Write a legacy password-derived FKSM\x01 sync_meta.enc and verify auto-upgrade to FKSM\x02.
+    let mut legacy_meta = SyncMeta::new("android-sec");
+    legacy_meta.entry_order = Some(foliokey_core::OrderedListSyncState {
+        items: vec![added.uuid.clone()],
+        updated_at: 1_700_000_020,
+        updated_by: "android-sec".to_owned(),
+    });
+    let prk = hkdf_sha256_extract(b"foliokey:ffi:sync_meta:salt:v1", old_pw.as_bytes());
+    let okm = hkdf_sha256_expand(&prk, b"foliokey:ffi:sync_meta:key:v1", SYNC_KEY_LEN)
+        .expect("expand legacy key");
+    let legacy_key = MasterKey::from_bytes(okm.as_slice().try_into().expect("32 bytes"));
+    let mut plain = serde_json::to_vec(&legacy_meta).expect("serialize legacy meta");
+    let aad = [b'F', b'K', b'S', b'M', SYNC_META_CIPHER_VERSION_V1];
+    let nonce = [0x51u8; 12];
+    let tag = Aes256Gcm::new_from_slice(legacy_key.as_bytes())
+        .expect("cipher")
+        .encrypt_in_place_detached(&Nonce::from(nonce), &aad, &mut plain)
+        .expect("encrypt legacy");
+    let mut v1_blob = Vec::new();
+    v1_blob.extend_from_slice(&aad);
+    v1_blob.extend_from_slice(&nonce);
+    v1_blob.extend_from_slice(&plain);
+    v1_blob.extend_from_slice(tag.as_slice());
+    fs::write(sync_meta_file_path(&temp.path), &v1_blob).expect("write legacy v1 meta");
+
+    let reopened =
+        FolioKeySession::open_vault(data_dir.clone(), old_pw.to_owned(), "android-sec".to_owned())
+            .expect("open legacy v1");
+    assert_eq!(reopened.get_entry_order().expect("order"), vec![added.uuid.clone()]);
+    let upgraded_bytes = fs::read(sync_meta_file_path(&temp.path)).expect("read upgraded meta");
+    assert_eq!(sync_meta_cipher_version(&upgraded_bytes), Some(SYNC_META_CIPHER_VERSION_V2));
+
+    // Inject sync_meta.enc write failure (replace file with directory) during change_password.
+    let saved_meta_bytes = upgraded_bytes;
+    let meta_path = sync_meta_file_path(&temp.path);
+    fs::remove_file(&meta_path).expect("remove meta file");
+    fs::create_dir(&meta_path).expect("create blocking dir");
+
+    assert!(matches!(
+        reopened.change_password(old_pw.to_owned(), new_pw.to_owned()),
+        Err(FfiError::IoError { .. })
+    ));
+
+    // Confirm vault.aegis.json was rolled back to old_pw (no split-brain).
+    let disk_vault = fs::read(vault_file_path(&temp.path)).expect("read disk vault");
+    assert!(decrypt_aegis_vault(&disk_vault, old_pw).is_ok());
+    assert!(decrypt_aegis_vault(&disk_vault, new_pw).is_err());
+
+    // Restore sync_meta.enc, add a user-named backup file, and verify password rotation keeps
+    // user-named files untouched while purging only managed old-password backups.
+    fs::remove_dir(&meta_path).expect("remove blocking dir");
+    fs::write(&meta_path, &saved_meta_bytes).expect("restore meta");
+
+    // Verify CoW transaction: failed add_entry write leaves list_entries clean (no dirty memory).
+    fs::remove_file(&meta_path).expect("remove meta for cow test");
+    fs::create_dir(&meta_path).expect("block meta for cow test");
+    let add_fail = reopened.add_entry(FfiEntryInput {
+        otp_type: FfiOtpType::Totp,
+        name: "must-not-persist".to_owned(),
+        issuer: "CowFail".to_owned(),
+        secret: Some("JBSWY3DPEHPK3PXP".to_owned()),
+        note: String::new(),
+        favorite: false,
+        groups: vec![],
+        digits: Some(6),
+        period: Some(30),
+        counter: None,
+        algorithm: Some("SHA1".to_owned()),
+    });
+    assert!(matches!(add_fail, Err(FfiError::IoError { .. })));
+    assert_eq!(reopened.list_entries().expect("list after failed add").len(), 1);
+    fs::remove_dir(&meta_path).expect("unblock meta after cow test");
+    fs::write(&meta_path, &saved_meta_bytes).expect("restore meta after cow test");
+
+    let backups_dir = backups_dir_path(&temp.path);
+    fs::create_dir_all(&backups_dir).expect("ensure backups dir");
+    let user_custom_backup = backups_dir.join("backup_custom_keep.aegis.json");
+    fs::write(&user_custom_backup, b"user-backup").expect("write custom backup");
+
+    reopened
+        .change_password(old_pw.to_owned(), new_pw.to_owned())
+        .expect("change password");
+    assert!(user_custom_backup.is_file(), "must never delete user-named backups");
+    let managed_backups: Vec<_> = fs::read_dir(&backups_dir)
+        .expect("read backups dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p != &user_custom_backup)
+        .collect();
+    assert_eq!(managed_backups.len(), 1);
+    let fresh_backup = fs::read(&managed_backups[0]).expect("read fresh backup");
+    assert!(decrypt_aegis_vault(&fresh_backup, new_pw).is_ok());
+    assert!(decrypt_aegis_vault(&fresh_backup, old_pw).is_err());
+
+    // And disk sync_meta.enc is valid FKSM\x02 under the new password's MasterKey.
+    let disk_meta = fs::read(&meta_path).expect("read rotated meta");
+    let (_db, new_km) = foliokey_core::decrypt_encrypted_aegis_vault_with_key(
+        &fs::read(vault_file_path(&temp.path)).expect("read new vault"),
+        new_pw,
+        foliokey_core::ScryptPolicy::LocalVault,
+    )
+    .expect("decrypt new vault");
+    assert!(decrypt_sync_meta(&disk_meta, new_km.master_key()).is_ok());
+
+    // Unwritable backups/ during change_password still commits new password cleanly in memory & disk.
+    let third_pw = "ThirdMaster!789";
+    fs::remove_dir_all(&backups_dir).expect("remove backups dir");
+    fs::write(&backups_dir, b"blocking-file").expect("replace backups dir with file");
+    reopened
+        .change_password(new_pw.to_owned(), third_pw.to_owned())
+        .expect("change password with unwritable backups");
+    let third_disk_vault = fs::read(vault_file_path(&temp.path)).expect("read third vault");
+    assert!(decrypt_aegis_vault(&third_disk_vault, third_pw).is_ok());
+    assert!(decrypt_aegis_vault(&third_disk_vault, new_pw).is_err());
+
+    // While backups/ is blocked, routine toggle_favorite fails cleanly without polluting memory.
+    assert!(matches!(
+        reopened.toggle_favorite(added.uuid.clone()),
+        Err(FfiError::IoError { .. })
+    ));
+    assert!(!reopened.list_entries().expect("list clean")[0].favorite);
+
+    // Restoring backups/ allows subsequent mutation using committed third_pw key material.
+    fs::remove_file(&backups_dir).expect("remove blocking file");
+    reopened
+        .toggle_favorite(added.uuid.clone())
+        .expect("toggle favorite after backup restored");
+    reopened.lock();
+    let final_open = FolioKeySession::open_vault(
+        data_dir,
+        third_pw.to_owned(),
+        "android-sec".to_owned(),
+    )
+    .expect("reopen with third password");
+    assert_eq!(final_open.list_entries().expect("list final").len(), 1);
+    assert!(final_open.list_entries().expect("list final")[0].favorite);
+}
+
+#[test]
+fn ffi_sync_client_slow_drip_deadline_chunked_read_and_post_connect_clock() {
+    let base_now = current_unix();
+    let token = [0x22u8; SYNC_KEY_LEN];
+    let payload = PairingPayload {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        device_id: "pc-drip".to_owned(),
+        device_name: "PC".to_owned(),
+        hosts: vec!["127.0.0.1".to_owned()],
+        port: 1,
+        pair_token_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token),
+        expires_at_unix: base_now + 60,
+    };
+
+    // 1. Slow-drip server sends 1 byte every 80ms; pairing with 250ms deadline fails promptly.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind drip");
+    let port = listener.local_addr().expect("addr").port();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut hdr = [0u8; HANDSHAKE_HEADER_LEN];
+            if s.read_exact(&mut hdr).is_ok() {
+                if let Ok((_, len)) = decode_handshake_header(hdr) {
+                    let mut b = vec![0u8; len];
+                    let _ = s.read_exact(&mut b);
+                }
+            }
+            let drip = [MSG_PAIR_RESPONSE, 0, 0, 0, 50, b'{', b'"'];
+            for byte in drip {
+                if s.write_all(&[byte]).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
+    });
+    let mut drip_payload = payload.clone();
+    drip_payload.port = port;
+    let uri = drip_payload.to_uri().expect("uri");
+    let start = Instant::now();
+    let err = execute_pairing_with_deadline(
+        &uri,
+        "cli-drip",
+        "Phone",
+        base_now,
+        Duration::from_millis(250),
+    )
+    .expect_err("slow drip must time out");
+    assert!(matches!(err, FfiError::NetworkError { .. }));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let _ = srv.join();
+
+    // 2. Malicious server advertises 15 MiB frame body then closes immediately (no 15 MiB prealloc).
+    let link_key = [0x77u8; SYNC_KEY_LEN];
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind chunk");
+    let port2 = listener2.local_addr().expect("addr2").port();
+    let srv2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().expect("accept2");
+        let mut hdr = [0u8; HANDSHAKE_HEADER_LEN];
+        stream.read_exact(&mut hdr).expect("hdr");
+        let (_, len) = decode_handshake_header(hdr).expect("dec hdr");
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect("body");
+        let init: SyncInitMessage = serde_json::from_slice(&body).expect("init");
+        // Verify post-connect clock offset (+10s) was actually used!
+        assert_eq!(init.sent_at_unix, base_now + 10);
+        let (accept, mut srv_cipher) = server_accept_sync(
+            &init,
+            &link_key,
+            "pc-chunk",
+            base_now + 10,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .expect("accept sync");
+        write_server_handshake(&mut stream, MSG_SYNC_ACCEPT, &accept);
+
+        let mut env_len_buf = [0u8; 4];
+        stream.read_exact(&mut env_len_buf).expect("env len");
+        let env_len = read_frame_body_len(env_len_buf).expect("env len val");
+        let mut env_body = vec![0u8; env_len];
+        stream.read_exact(&mut env_body).expect("env body");
+        let _ = srv_cipher.open_frame(&env_body).expect("open env");
+
+        // Advertise 15 MiB body then immediately drop connection.
+        let fake_len = (15u32 * 1024 * 1024).to_be_bytes();
+        let _ = stream.write_all(&fake_len);
+        let _ = stream.flush();
+    });
+    let sess = VaultSession::new_empty("cli-chunk");
+    let env_bytes = sess
+        .export_sync_envelope("cli-chunk", base_now + 10)
+        .expect("env")
+        .encode_zeroizing()
+        .expect("encode");
+    let res = execute_sync_exchange_with_clock(
+        &["127.0.0.1".to_owned()],
+        port2,
+        "cli-chunk",
+        "pc-chunk",
+        &link_key,
+        &env_bytes,
+        || base_now + 10,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    );
+    assert!(matches!(res, Err(FfiError::NetworkError { .. })));
+    srv2.join().expect("srv2 join");
+}
+
+#[test]
+fn ffi_sensitive_dtos_zeroize_and_redact_debug() {
+    use zeroize::Zeroize;
+
+    let mut input = FfiEntryInput {
+        otp_type: FfiOtpType::Totp,
+        name: "alice".to_owned(),
+        issuer: "Acme".to_owned(),
+        secret: Some("SENTINEL_FFI_SECRET".to_owned()),
+        note: "SENTINEL_FFI_NOTE".to_owned(),
+        favorite: true,
+        groups: vec!["G".to_owned()],
+        digits: Some(6),
+        period: Some(30),
+        counter: None,
+        algorithm: Some("SHA1".to_owned()),
+    };
+    let in_dbg = format!("{input:?}");
+    assert!(!in_dbg.contains("SENTINEL_FFI_SECRET"));
+    assert!(!in_dbg.contains("SENTINEL_FFI_NOTE"));
+    input.zeroize();
+    assert!(input.secret.is_none());
+    assert!(input.note.is_empty());
+
+    let mut peer = FfiPairedPeerResult {
+        peer_device_id: "pc".to_owned(),
+        peer_device_name: "PC".to_owned(),
+        link_key: vec![0xAB; 32],
+        paired_at_unix: 100,
+    };
+    assert!(!format!("{peer:?}").contains("171"));
+    peer.zeroize();
+    assert!(peer.link_key.is_empty());
+
+    let mut snap = FfiOtpSnapshot {
+        uuid: "u".to_owned(),
+        code: Some("123456".to_owned()),
+        next_code: Some("654321".to_owned()),
+        remaining_secs: 10,
+        period: 30,
+        digits: 6,
+        error: None,
+    };
+    let snap_dbg = format!("{snap:?}");
+    assert!(!snap_dbg.contains("123456"));
+    assert!(!snap_dbg.contains("654321"));
+    snap.zeroize();
+    assert!(snap.code.is_none());
+    assert!(snap.next_code.is_none());
+
+    let mut qr = FfiQrMatrix {
+        width: 21,
+        modules: vec![1; 441],
+    };
+    assert!(!format!("{qr:?}").contains("1, 1, 1"));
+    qr.zeroize();
+    assert!(qr.modules.is_empty());
+}
+
+#[test]
+fn ffi_nonstandard_otp_preservation_deep_folder_guard_and_stale_tmp_sweep() {
+    let temp = TempDirGuard::new("other_otp_deep");
+    let data_dir = temp.path_str();
+    let pw = "OtherOtp!123";
+    let session =
+        FolioKeySession::create_new_vault(data_dir.clone(), pw.to_owned(), "android-other".to_owned())
+            .expect("create vault");
+
+    // Creating a brand-new entry with FfiOtpType::Other is rejected.
+    assert!(matches!(
+        session.add_entry(FfiEntryInput {
+            otp_type: FfiOtpType::Other,
+            name: "bad".to_owned(),
+            issuer: "Bad".to_owned(),
+            secret: Some("JBSWY3DPEHPK3PXP".to_owned()),
+            note: String::new(),
+            favorite: false,
+            groups: vec![],
+            digits: None,
+            period: None,
+            counter: None,
+            algorithm: None,
+        }),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    // Import plaintext Aegis JSON containing yandex, motp (hex + pin), and 16/17-level folders.
+    let prefix_16 = std::iter::repeat_n("d", 16).collect::<Vec<_>>().join("/");
+    let path_17 = format!("{prefix_16}/leaf");
+    let import_json = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "header": { "slots": [], "params": null },
+        "db": {
+            "version": 3,
+            "groups": [
+                { "uuid": "g-16", "name": prefix_16 },
+                { "uuid": "g-17", "name": path_17 }
+            ],
+            "entries": [
+                {
+                    "type": "yandex",
+                    "uuid": "u-yandex",
+                    "name": "ya-user",
+                    "issuer": "Yandex",
+                    "note": "old",
+                    "groups": ["g-17"],
+                    "info": { "secret": "JBSWY3DPEHPK3PXP", "pin": "1234", "algo": "SHA256", "digits": 8 }
+                },
+                {
+                    "type": "motp",
+                    "uuid": "u-motp",
+                    "name": "mo-user",
+                    "issuer": "mOTP",
+                    "note": "old-mo",
+                    "groups": ["g-16"],
+                    "info": { "secret": "0123456789abcdef", "pin": "9999", "algo": "MD5", "digits": 6, "period": 10 }
+                }
+            ]
+        }
+    }))
+    .expect("serialize nonstandard import");
+
+    let summary = session
+        .import_aegis_json(import_json, None, false)
+        .expect("import nonstandard");
+    assert_eq!(summary.imported, 2);
+
+    let listed = session.list_entries().expect("list nonstandard");
+    assert!(listed.iter().all(|e| e.otp_type == FfiOtpType::Other));
+
+    // Edit note & keep 17-level group on yandex, then edit note on motp (even passing Totp type!).
+    session
+        .update_entry(
+            "u-yandex".to_owned(),
+            FfiEntryInput {
+                otp_type: FfiOtpType::Totp,
+                name: "ya-user-renamed".to_owned(),
+                issuer: "Yandex".to_owned(),
+                secret: Some("IGNORED_OVERWRITE".to_owned()),
+                note: "updated-yandex-note".to_owned(),
+                favorite: true,
+                groups: vec![path_17.clone()],
+                digits: Some(6),
+                period: Some(30),
+                counter: None,
+                algorithm: Some("SHA1".to_owned()),
+            },
+        )
+        .expect("update yandex");
+    session
+        .update_entry(
+            "u-motp".to_owned(),
+            FfiEntryInput {
+                otp_type: FfiOtpType::Other,
+                name: "mo-user".to_owned(),
+                issuer: "mOTP".to_owned(),
+                secret: None,
+                note: "updated-motp-note".to_owned(),
+                favorite: false,
+                groups: vec![prefix_16.clone()],
+                digits: None,
+                period: None,
+                counter: None,
+                algorithm: None,
+            },
+        )
+        .expect("update motp");
+
+    let exported = session
+        .export_aegis_encrypted_json("Export!123".to_owned())
+        .expect("export encrypted");
+    let dec = decrypt_aegis_vault(&exported, "Export!123").expect("decrypt exported");
+    let ya = dec.entries.iter().find(|e| e.uuid == "u-yandex").expect("ya");
+    assert_eq!(ya.entry_type, "yandex");
+    assert_eq!(ya.name, "ya-user-renamed");
+    assert_eq!(ya.note, "updated-yandex-note");
+    assert!(ya.favorite);
+    assert_eq!(ya.info.secret.expose_secret(), "JBSWY3DPEHPK3PXP");
+    assert_eq!(ya.info.pin.as_ref().map(|p| p.expose_secret()), Some("1234"));
+    assert_eq!(ya.info.algo, "SHA256");
+    assert_eq!(ya.info.digits, 8);
+    let mo = dec.entries.iter().find(|e| e.uuid == "u-motp").expect("mo");
+    assert_eq!(mo.entry_type, "motp");
+    assert_eq!(mo.note, "updated-motp-note");
+    assert_eq!(mo.info.secret.expose_secret(), "0123456789abcdef");
+    assert_eq!(mo.info.pin.as_ref().map(|p| p.expose_secret()), Some("9999"));
+    assert_eq!(mo.info.algo, "MD5");
+    assert_eq!(mo.info.period, Some(10));
+
+    // Deleting a 17-level path MUST be rejected without deleting the 16-level ancestor or entries.
+    assert!(matches!(
+        session.delete_folder(path_17, FfiDeleteFolderMode::DeleteEntries),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert_eq!(session.list_entries().expect("entries still intact").len(), 2);
+
+    // Stale .*.tmp cleanup removes files older than 60s while preserving fresh temp files.
+    let stale_tmp = temp.path.join(".vault.aegis.json.stale.tmp");
+    let fresh_tmp = temp.path.join(".vault.aegis.json.fresh.tmp");
+    let backups_dir = backups_dir_path(&temp.path);
+    fs::create_dir_all(&backups_dir).expect("create backups dir");
+    let stale_backup_tmp = backups_dir.join(".backup.stale.tmp");
+    fs::write(&stale_tmp, b"old").expect("write stale tmp");
+    fs::write(&fresh_tmp, b"fresh").expect("write fresh tmp");
+    fs::write(&stale_backup_tmp, b"old").expect("write stale backup tmp");
+    let old_time = SystemTime::now() - Duration::from_secs(120);
+    fs::File::options()
+        .write(true)
+        .open(&stale_tmp)
+        .expect("open stale")
+        .set_modified(old_time)
+        .expect("set old time");
+    fs::File::options()
+        .write(true)
+        .open(&stale_backup_tmp)
+        .expect("open stale backup")
+        .set_modified(old_time)
+        .expect("set old backup time");
+
+    let swept = sweep_stale_tmp_files(&temp.path);
+    assert_eq!(swept, 2);
+    assert!(!stale_tmp.exists());
+    assert!(!stale_backup_tmp.exists());
+    assert!(fresh_tmp.exists());
+    assert!(vault_file_path(&temp.path).is_file());
+}
+
+#[test]
+fn signal_connection_resets_write_timeout_after_near_deadline_handshake() {
+    let base_now = current_unix();
+    let link_key = [0x6Eu8; SYNC_KEY_LEN];
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind signal reset");
+    let port = listener.local_addr().expect("addr").port();
+
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut hdr = [0u8; HANDSHAKE_HEADER_LEN];
+        stream.read_exact(&mut hdr).expect("hdr");
+        let (_, len) = decode_handshake_header(hdr).expect("dec hdr");
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect("body");
+        let init: SyncInitMessage = serde_json::from_slice(&body).expect("init");
+        // Delay close to the 400ms handshake deadline before sending accept.
+        thread::sleep(Duration::from_millis(280));
+        let (accept, _cipher) = server_accept_signal(
+            &init,
+            &link_key,
+            "pc-reset",
+            base_now,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .expect("accept signal");
+        write_server_handshake(&mut stream, MSG_SIGNAL_ACCEPT, &accept);
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let conn = SignalConnection::connect_with_clock_and_deadline(
+        &["127.0.0.1".to_owned()],
+        port,
+        "phone-reset",
+        "pc-reset",
+        &link_key,
+        || base_now,
+        Duration::from_millis(400),
+    )
+    .expect("connect near deadline");
+    assert_eq!(
+        conn.sender_write_timeout().expect("write_timeout"),
+        Some(Duration::from_secs(10))
+    );
+    conn.disconnect();
+    srv.join().expect("srv join");
 }

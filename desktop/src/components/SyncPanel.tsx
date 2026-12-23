@@ -827,6 +827,9 @@ export function SyncPanel({
               onChange={(e) => setDeviceNameDraft(e.target.value)}
               onBlur={commitDeviceName}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
                 }
@@ -852,6 +855,9 @@ export function SyncPanel({
               }}
               onBlur={commitSyncPort}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
                 }

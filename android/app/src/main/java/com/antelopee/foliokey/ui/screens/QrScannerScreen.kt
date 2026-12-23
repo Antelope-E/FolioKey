@@ -4,6 +4,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.TorchState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.antelopee.foliokey.sync.QrImageDecoder
 import com.antelopee.foliokey.ui.theme.LocalFolioKeyColors
@@ -85,6 +87,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -135,8 +138,15 @@ fun QrScannerScreen(
     if (hasCameraPermission) {
         DisposableEffect(lifecycleOwner, previewView) {
             val disposed = AtomicBoolean(false)
+            val yBufferRef = AtomicReference<ByteArray?>(null)
             var activeProvider: ProcessCameraProvider? = null
             var activeAnalysis: ImageAnalysis? = null
+            var observedCamera: Camera? = null
+            val torchObserver = Observer<Int> { state ->
+                if (!disposed.get()) {
+                    torchEnabled = (state == TorchState.ON)
+                }
+            }
             val analyzerExecutor = ThreadPoolExecutor(
                 1,
                 1,
@@ -182,6 +192,7 @@ fun QrScannerScreen(
                                                     width = imageProxy.width,
                                                     height = imageProxy.height,
                                                     reader = reader,
+                                                    reusableBuffer = yBufferRef,
                                                 )
                                                 if (!text.isNullOrBlank() &&
                                                     scanHandled.compareAndSet(false, true)
@@ -210,6 +221,9 @@ fun QrScannerScreen(
                             preview,
                             analysis,
                         )
+                        observedCamera?.cameraInfo?.torchState?.removeObserver(torchObserver)
+                        observedCamera = camera
+                        camera.cameraInfo.torchState.observe(lifecycleOwner, torchObserver)
                         boundCamera = camera
                         hasFlashUnit = camera.cameraInfo.hasFlashUnit()
                         cameraBindFailed = false
@@ -222,6 +236,9 @@ fun QrScannerScreen(
 
             onDispose {
                 disposed.set(true)
+                runCatching { observedCamera?.cameraInfo?.torchState?.removeObserver(torchObserver) }
+                observedCamera = null
+                yBufferRef.set(null)
                 boundCamera = null
                 hasFlashUnit = false
                 torchEnabled = false
@@ -313,7 +330,6 @@ fun QrScannerScreen(
                         IconButton(
                             onClick = {
                                 val next = !torchEnabled
-                                torchEnabled = next
                                 boundCamera?.cameraControl?.enableTorch(next)
                             },
                         ) {

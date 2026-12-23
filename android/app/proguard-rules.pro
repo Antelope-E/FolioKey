@@ -1,5 +1,6 @@
 # Keep JNA and UniFFI generated bindings intact in Release R8 builds.
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,LineNumberTable,SourceFile
+-renamesourcefileattribute SourceFile
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
 -keep class * extends com.sun.jna.Structure { *; }

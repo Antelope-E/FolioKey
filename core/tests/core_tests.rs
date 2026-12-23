@@ -4,12 +4,16 @@ use serde_json::json;
 
 use foliokey_core::{
     build_folder_tree, build_folder_tree_with_options, decode_base32_secret, decrypt_aegis_vault,
-    encrypt_aegis_vault, generate_hotp, generate_hotp_raw, generate_otp_for_entry,
-    generate_steam_totp, generate_steam_totp_raw, generate_totp, generate_totp_raw,
-    is_encrypted_aegis_vault, parse_group_path, AegisVaultFile, CoreError, FolderTreeOptions,
-    KeySlot, OtpAlgorithm, OtpInfo, OtpOutput, OtpSecret, TotpCode, VaultDb, VaultDbField,
-    VaultEntry, VaultGroup, AEGIS_DB_VERSION, AEGIS_VAULT_VERSION, DEFAULT_SCRYPT_N,
-    DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R, MAX_PASSWORD_SLOTS, SLOT_TYPE_BIOMETRIC,
+    decrypt_encrypted_aegis_vault_with_key, encrypt_aegis_vault,
+    encrypt_aegis_vault_with_key_material, ensure_group_path, generate_hotp, generate_hotp_raw,
+    generate_otp_for_entry, generate_steam_totp, generate_steam_totp_raw, generate_totp,
+    generate_totp_raw, is_encrypted_aegis_vault, parse_group_path, parse_otpauth_uri,
+    rename_folder_prefix, verify_password_against_key_material, zeroize_json_value,
+    AegisVaultFile, CoreError, FolderTreeOptions, KeySlot, OtpAlgorithm, OtpInfo, OtpOutput,
+    OtpSecret, ScryptPolicy, SyncMeta, TotpCode, VaultDb, VaultDbField, VaultEntry, VaultGroup,
+    VaultSession, AEGIS_DB_VERSION, AEGIS_VAULT_VERSION, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P,
+    DEFAULT_SCRYPT_R, MAX_BASE32_SECRET_LEN, MAX_FOLDER_DEPTH, MAX_OTPAUTH_URI_LEN,
+    MAX_PASSWORD_SLOTS, MAX_TOTAL_SCRYPT_WORK, MAX_TOTAL_SLOTS, SLOT_TYPE_BIOMETRIC,
     SLOT_TYPE_PASSWORD,
 };
 
@@ -672,10 +676,20 @@ fn outer_protocol_consistency_and_multi_slot_fault_tolerance() {
     .unwrap();
     assert!(!is_encrypted_aegis_vault(&probe_plain).unwrap());
 
-    // Header/db inconsistency must be rejected cleanly.
-    let inconsistent_plain = serde_json::to_vec(&json!({
+    // Empty slots array with null params is accepted as a valid plaintext Aegis vault.
+    let empty_slots_plain = serde_json::to_vec(&json!({
         "version": 1,
         "header": { "slots": [], "params": null },
+        "db": { "version": 3, "entries": [], "groups": [] }
+    }))
+    .unwrap();
+    assert!(!is_encrypted_aegis_vault(&empty_slots_plain).unwrap());
+    assert_eq!(decrypt_aegis_vault(&empty_slots_plain, "").unwrap().version, 3);
+
+    // Header/db inconsistency (non-empty slots on plaintext db) must be rejected cleanly.
+    let inconsistent_plain = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": { "slots": [{ "type": SLOT_TYPE_PASSWORD, "uuid": "x" }], "params": null },
         "db": { "version": 3, "entries": [], "groups": [] }
     }))
     .unwrap();
@@ -959,4 +973,510 @@ fn decrypt_aegis_vault_deduplicates_duplicate_entry_uuids() {
     assert_eq!(dec.entries[2].uuid, unique_uuid);
     let enc_ids: HashSet<&str> = dec.entries.iter().map(|e| e.uuid.as_str()).collect();
     assert_eq!(enc_ids.len(), 3);
+}
+
+#[test]
+fn scrypt_defaults_policy_tiers_work_budget_and_hex_precheck() {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use std::time::Instant;
+
+    assert_eq!(DEFAULT_SCRYPT_N, 65_536);
+    assert_eq!(DEFAULT_SCRYPT_R, 8);
+    assert_eq!(DEFAULT_SCRYPT_P, 2);
+
+    // Default encryption emits N=65536, r=8, p=2 and supports key-material reuse & password verify.
+    let db = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: Vec::new(),
+        entries: vec![make_dummy_entry("km-1", vec![])],
+        extra: BTreeMap::new(),
+    };
+    let enc = encrypt_aegis_vault(&db, "StrongVault!1").unwrap();
+    let parsed: AegisVaultFile = serde_json::from_slice(&enc).unwrap();
+    let slot = match parsed.header.slots.unwrap().remove(0) {
+        KeySlot::Password(s) => s,
+        other => panic!("expected password slot, got {other:?}"),
+    };
+    assert_eq!(slot.n, 65_536);
+    assert_eq!(slot.r, 8);
+    assert_eq!(slot.p, 2);
+
+    let (dec_db, km) =
+        decrypt_encrypted_aegis_vault_with_key(&enc, "StrongVault!1", ScryptPolicy::LocalVault)
+            .unwrap();
+    assert_eq!(dec_db.entries.len(), 1);
+    assert!(verify_password_against_key_material(&km, "StrongVault!1").is_ok());
+    assert!(matches!(
+        verify_password_against_key_material(&km, "WrongPass!"),
+        Err(CoreError::InvalidPassword)
+    ));
+    let resaved = encrypt_aegis_vault_with_key_material(&dec_db, &km).unwrap();
+    let parsed_resaved: AegisVaultFile = serde_json::from_slice(&resaved).unwrap();
+    assert_ne!(parsed_resaved.header.params.unwrap().nonce, parsed.header.params.unwrap().nonce);
+
+    // Plaintext vault is rejected by decrypt_encrypted_aegis_vault_with_key.
+    let plaintext_json = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": { "slots": null, "params": null },
+        "db": { "version": 3, "entries": [], "groups": [] }
+    }))
+    .unwrap();
+    assert!(matches!(
+        decrypt_encrypted_aegis_vault_with_key(&plaintext_json, "pw", ScryptPolicy::LocalVault),
+        Err(CoreError::CorruptedCiphertext(_))
+    ));
+
+    // Weak external vault (N=16384, salt=8B) is rejected by LocalVault but allowed by LegacyAegisImport.
+    let weak_salt = [0x11u8; 8];
+    let weak_n = 16_384u32;
+    let weak_r = 8u32;
+    let weak_p = 1u32;
+    let params = scrypt::Params::new(weak_n.trailing_zeros() as u8, weak_r, weak_p, 32).unwrap();
+    let mut wrap_key = [0u8; 32];
+    scrypt::scrypt(b"legacy-pw", &weak_salt, &params, &mut wrap_key).unwrap();
+    let mk = [0x42u8; 32];
+    let mut wrapped_mk = mk.to_vec();
+    let slot_nonce = [0x22u8; 12];
+    let slot_tag = Aes256Gcm::new_from_slice(&wrap_key)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(slot_nonce), b"", &mut wrapped_mk)
+        .unwrap();
+    let mut inner_bytes = serde_json::to_vec(&db).unwrap();
+    let db_nonce = [0x33u8; 12];
+    let db_tag = Aes256Gcm::new_from_slice(&mk)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(db_nonce), b"", &mut inner_bytes)
+        .unwrap();
+    let weak_vault = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": {
+            "slots": [{
+                "type": 1, "uuid": "s1", "key": hex::encode(&wrapped_mk),
+                "key_params": { "nonce": hex::encode(slot_nonce), "tag": hex::encode(slot_tag) },
+                "n": weak_n, "r": weak_r, "p": weak_p, "salt": hex::encode(weak_salt)
+            }],
+            "params": { "nonce": hex::encode(db_nonce), "tag": hex::encode(db_tag) }
+        },
+        "db": STANDARD.encode(&inner_bytes)
+    }))
+    .unwrap();
+    assert!(matches!(
+        decrypt_encrypted_aegis_vault_with_key(&weak_vault, "legacy-pw", ScryptPolicy::LocalVault),
+        Err(CoreError::InvalidScryptParams(_))
+    ));
+    let (legacy_dec, _) = decrypt_encrypted_aegis_vault_with_key(
+        &weak_vault,
+        "legacy-pw",
+        ScryptPolicy::LegacyAegisImport,
+    )
+    .unwrap();
+    assert_eq!(legacy_dec.entries.len(), 1);
+
+    // Multi-slot cumulative work budget fails fast in milliseconds without running scrypt.
+    let expensive_slots: Vec<_> = (0..16)
+        .map(|i| {
+            json!({
+                "type": 1, "uuid": format!("s-{i}"), "key": "00".repeat(32),
+                "key_params": { "nonce": "00".repeat(12), "tag": "00".repeat(16) },
+                "n": 131_072, "r": 8, "p": 2, "salt": "11".repeat(32)
+            })
+        })
+        .collect();
+    const { assert!(16u64 * 131_072 * 8 * 2 > MAX_TOTAL_SCRYPT_WORK) };
+    let over_budget_vault = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": {
+            "slots": expensive_slots,
+            "params": { "nonce": "00".repeat(12), "tag": "00".repeat(16) }
+        },
+        "db": STANDARD.encode(b"{}")
+    }))
+    .unwrap();
+    let t0 = Instant::now();
+    assert!(matches!(
+        decrypt_aegis_vault(&over_budget_vault, "pw"),
+        Err(CoreError::InvalidScryptParams(_))
+    ));
+    assert!(t0.elapsed().as_millis() < 200);
+
+    // Total slot count > MAX_TOTAL_SLOTS fails fast.
+    let too_many_slots: Vec<_> = (0..=MAX_TOTAL_SLOTS)
+        .map(|i| json!({ "type": 2, "uuid": format!("bio-{i}") }))
+        .collect();
+    let over_slots_vault = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": {
+            "slots": too_many_slots,
+            "params": { "nonce": "00".repeat(12), "tag": "00".repeat(16) }
+        },
+        "db": STANDARD.encode(b"{}")
+    }))
+    .unwrap();
+    assert!(matches!(
+        decrypt_aegis_vault(&over_slots_vault, "pw"),
+        Err(CoreError::InvalidScryptParams(_))
+    ));
+
+    // Malformed slot.key hex with valid expensive scrypt params (N=2^18, r=8, p=1 = 256 MiB) fails BEFORE scrypt.
+    let bad_hex_vault = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": {
+            "slots": [{
+                "type": 1, "uuid": "bad-hex", "key": "zzzz",
+                "key_params": { "nonce": "00".repeat(12), "tag": "00".repeat(16) },
+                "n": 262_144, "r": 8, "p": 1, "salt": "11".repeat(32)
+            }],
+            "params": { "nonce": "00".repeat(12), "tag": "00".repeat(16) }
+        },
+        "db": STANDARD.encode(b"{}")
+    }))
+    .unwrap();
+    let t1 = Instant::now();
+    assert!(matches!(
+        decrypt_aegis_vault(&bad_hex_vault, "pw"),
+        Err(CoreError::CorruptedCiphertext(_))
+    ));
+    assert!(t1.elapsed().as_millis() < 200);
+}
+
+#[test]
+fn deep_folder_paths_cap_at_16_and_never_stack_overflow() {
+    let deep_name = std::iter::repeat_n("seg", 20_000)
+        .collect::<Vec<_>>()
+        .join("/");
+    let segments = parse_group_path(&deep_name);
+    assert_eq!(segments.len(), MAX_FOLDER_DEPTH);
+
+    let mut db = VaultDb::new_empty();
+    db.groups.push(VaultGroup {
+        uuid: "g-deep".to_owned(),
+        name: deep_name.clone(),
+        extra: BTreeMap::new(),
+    });
+    db.entries.push(make_dummy_entry("e-deep", vec!["g-deep"]));
+
+    let tree = build_folder_tree(&db);
+    assert_eq!(tree.roots.len(), 1);
+    let mut depth = 0usize;
+    let mut cur = &tree.roots[0];
+    loop {
+        depth += 1;
+        if cur.children.is_empty() {
+            break;
+        }
+        cur = &cur.children[0];
+    }
+    assert_eq!(depth, MAX_FOLDER_DEPTH);
+    assert_eq!(tree.roots[0].unique_entry_count(), 1);
+    assert_eq!(tree.roots[0].total_entry_count(), 1);
+    assert_eq!(tree.roots[0].collect_unique_entry_uuids(), vec!["e-deep"]);
+
+    // Creating or renaming into depth > MAX_FOLDER_DEPTH is rejected.
+    let too_deep = std::iter::repeat_n("d", MAX_FOLDER_DEPTH + 1)
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut ops_db = VaultDb::new_empty();
+    assert!(matches!(
+        ensure_group_path(&mut ops_db, &too_deep),
+        Err(CoreError::InvalidFolderPath(_))
+    ));
+    let exact_16 = std::iter::repeat_n("d", MAX_FOLDER_DEPTH)
+        .collect::<Vec<_>>()
+        .join("/");
+    ensure_group_path(&mut ops_db, &exact_16).unwrap();
+    assert!(matches!(
+        rename_folder_prefix(&mut ops_db, "d", "x/y"),
+        Err(CoreError::InvalidFolderPath(_))
+    ));
+}
+
+#[test]
+fn zeroization_debug_redaction_and_error_sanitization() {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use zeroize::Zeroize;
+
+    let sentinel_secret = "SENTINELSECRETVALUE12345";
+    let sentinel_note = "SENTINEL_NOTE_987";
+    let sentinel_code = "654321";
+    let sentinel_extra = "SENTINEL_EXTRA_VALUE";
+
+    let mut grp = VaultGroup {
+        uuid: "grp-uuid-secret".to_owned(),
+        name: "Work".to_owned(),
+        extra: BTreeMap::from([("custom".to_owned(), json!(sentinel_extra))]),
+    };
+    let grp_dbg = format!("{grp:?}");
+    assert!(!grp_dbg.contains(sentinel_extra));
+    grp.zeroize();
+    assert!(grp.uuid.is_empty());
+    assert!(grp.name.is_empty());
+    assert!(grp.extra.is_empty());
+
+    let mut db = VaultDb::new_empty();
+    db.groups.push(VaultGroup {
+        uuid: "g1".to_owned(),
+        name: "G1".to_owned(),
+        extra: BTreeMap::from([("k".to_owned(), json!(sentinel_extra))]),
+    });
+    db.entries.push(VaultEntry {
+        entry_type: "totp".to_owned(),
+        uuid: "u1".to_owned(),
+        name: "alice".to_owned(),
+        issuer: "Acme".to_owned(),
+        note: sentinel_note.to_owned(),
+        favorite: true,
+        icon: None,
+        icon_mime: None,
+        info: OtpInfo {
+            secret: OtpSecret::from(RFC_SHA1_BASE32_SECRET),
+            algo: "SHA1".to_owned(),
+            digits: 6,
+            period: Some(30),
+            counter: None,
+            pin: None,
+            extra: BTreeMap::from([("meta".to_owned(), json!(sentinel_extra))]),
+        },
+        groups: vec!["g1".to_owned()],
+        extra: BTreeMap::from([("x".to_owned(), json!(sentinel_extra))]),
+    });
+    db.extra.insert("db_x".to_owned(), json!(sentinel_extra));
+    db.zeroize();
+    assert!(db.entries.is_empty());
+    assert!(db.groups.is_empty());
+    assert!(db.extra.is_empty());
+
+    let mut val = json!({ sentinel_extra: [sentinel_secret, { "inner": sentinel_note }] });
+    zeroize_json_value(&mut val);
+    assert!(val.is_null());
+
+    let mut totp = TotpCode {
+        code: sentinel_code.to_owned(),
+        period: 30,
+        remaining_seconds: 15,
+    };
+    assert!(!format!("{totp:?}").contains(sentinel_code));
+    totp.zeroize();
+    assert!(totp.code.is_empty());
+
+    let mut otp_out = OtpOutput::Hotp {
+        code: sentinel_code.to_owned(),
+        counter: 7,
+    };
+    assert!(!format!("{otp_out:?}").contains(sentinel_code));
+    otp_out.zeroize();
+    assert_eq!(
+        otp_out,
+        OtpOutput::Hotp {
+            code: String::new(),
+            counter: 0
+        }
+    );
+
+    let session = VaultSession::new_empty("dbg-dev");
+    let meta = SyncMeta::new("dbg-dev");
+    assert!(!format!("{meta:?}").contains(sentinel_secret));
+    drop(session);
+
+    // OtpAlgorithm, decode_base32_secret, and parse_otpauth_uri never echo raw user input.
+    let algo_err = OtpAlgorithm::parse(sentinel_secret).unwrap_err().to_string();
+    assert!(!algo_err.contains(sentinel_secret));
+
+    let oversized_b32 = "A".repeat(MAX_BASE32_SECRET_LEN + 1);
+    assert!(matches!(
+        decode_base32_secret(&oversized_b32),
+        Err(CoreError::InvalidBase32Secret(_))
+    ));
+
+    let oversized_uri = format!("otpauth://totp/a?secret={}", "A".repeat(MAX_OTPAUTH_URI_LEN));
+    assert!(matches!(
+        parse_otpauth_uri(&oversized_uri),
+        Err(CoreError::InvalidOtpAuthUri(_))
+    ));
+
+    for bad_uri in [
+        format!("otpauth://totp/a?secret={RFC_SHA1_BASE32_SECRET}&digits={sentinel_secret}"),
+        format!("otpauth://totp/a?secret={RFC_SHA1_BASE32_SECRET}&period={sentinel_secret}"),
+        format!("otpauth://hotp/a?secret={RFC_SHA1_BASE32_SECRET}&counter={sentinel_secret}"),
+        format!("otpauth://totp/%{sentinel_secret}?secret={RFC_SHA1_BASE32_SECRET}"),
+        format!("{sentinel_secret}://totp/a?secret={RFC_SHA1_BASE32_SECRET}"),
+    ] {
+        let msg = parse_otpauth_uri(&bad_uri).unwrap_err().to_string();
+        assert!(!msg.contains(sentinel_secret), "leaked sentinel in error: {msg}");
+    }
+
+    // Encrypted vault with malformed inner JSON sanitizes serde_json::Error.
+    let mk = [0x55u8; 32];
+    let salt = [0x66u8; 32];
+    let params = scrypt::Params::new(15, 8, 1, 32).unwrap();
+    let mut wrap_key = [0u8; 32];
+    scrypt::scrypt(b"pw", &salt, &params, &mut wrap_key).unwrap();
+    let mut wrapped_mk = mk.to_vec();
+    let slot_nonce = [0x77u8; 12];
+    let slot_tag = Aes256Gcm::new_from_slice(&wrap_key)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(slot_nonce), b"", &mut wrapped_mk)
+        .unwrap();
+    let mut bad_inner = format!(r#"{{"version": 3, "entries": "{sentinel_secret}"}}"#).into_bytes();
+    let db_nonce = [0x88u8; 12];
+    let db_tag = Aes256Gcm::new_from_slice(&mk)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(db_nonce), b"", &mut bad_inner)
+        .unwrap();
+    let bad_vault = serde_json::to_vec(&json!({
+        "version": 1,
+        "header": {
+            "slots": [{
+                "type": 1, "uuid": "s1", "key": hex::encode(&wrapped_mk),
+                "key_params": { "nonce": hex::encode(slot_nonce), "tag": hex::encode(slot_tag) },
+                "n": 32768, "r": 8, "p": 1, "salt": hex::encode(salt)
+            }],
+            "params": { "nonce": hex::encode(db_nonce), "tag": hex::encode(db_tag) }
+        },
+        "db": STANDARD.encode(&bad_inner)
+    }))
+    .unwrap();
+    let err = decrypt_aegis_vault(&bad_vault, "pw").unwrap_err();
+    assert!(matches!(err, CoreError::CorruptedCiphertext(_)));
+    assert!(!err.to_string().contains(sentinel_secret));
+}
+
+#[test]
+fn aegis_legacy_base64_group_dedup_lossless_17_level_merge_and_strict_uri_hex() {
+    use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    use base64::Engine as _;
+    use foliokey_core::{merge_vault_db, ImportConflictPolicy};
+    use std::collections::HashSet;
+
+    // 1. LegacyAegisImport accepts 76-col CRLF-wrapped and unpadded Base64 db payloads,
+    //    and deduplicates duplicate group UUIDs.
+    let dup_group_uuid = "99999999-9999-4999-8999-999999999999";
+    let db = VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: vec![
+            VaultGroup {
+                uuid: dup_group_uuid.to_owned(),
+                name: "GroupA".to_owned(),
+                extra: BTreeMap::new(),
+            },
+            VaultGroup {
+                uuid: dup_group_uuid.to_owned(),
+                name: "GroupB".to_owned(),
+                extra: BTreeMap::new(),
+            },
+        ],
+        entries: vec![make_dummy_entry("gdup-e1", vec![dup_group_uuid])],
+        extra: BTreeMap::from([("db_flag".to_owned(), json!("kept"))]),
+    };
+
+    let mk = [0x44u8; 32];
+    let salt = [0x55u8; 32];
+    let params = scrypt::Params::new(14, 8, 1, 32).unwrap();
+    let mut wrap_key = [0u8; 32];
+    scrypt::scrypt(b"leg-pw", &salt, &params, &mut wrap_key).unwrap();
+    let mut wrapped_mk = mk.to_vec();
+    let slot_nonce = [0x11u8; 12];
+    let slot_tag = Aes256Gcm::new_from_slice(&wrap_key)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(slot_nonce), b"", &mut wrapped_mk)
+        .unwrap();
+    let mut inner = serde_json::to_vec(&db).unwrap();
+    let db_nonce = [0x22u8; 12];
+    let db_tag = Aes256Gcm::new_from_slice(&mk)
+        .unwrap()
+        .encrypt_in_place_detached(&Nonce::from(db_nonce), b"", &mut inner)
+        .unwrap();
+
+    let std_b64 = STANDARD.encode(&inner);
+    let wrapped_b64 = std_b64
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let nopad_b64 = STANDARD_NO_PAD.encode(&inner);
+
+    for encoded in [&wrapped_b64, &nopad_b64] {
+        let vault_json = serde_json::to_vec(&json!({
+            "version": 1,
+            "header": {
+                "slots": [{
+                    "type": 1, "uuid": "s1", "key": hex::encode(&wrapped_mk),
+                    "key_params": { "nonce": hex::encode(slot_nonce), "tag": hex::encode(slot_tag) },
+                    "n": 16384, "r": 8, "p": 1, "salt": hex::encode(salt)
+                }],
+                "params": { "nonce": hex::encode(db_nonce), "tag": hex::encode(db_tag) }
+            },
+            "db": encoded
+        }))
+        .unwrap();
+        let dec = decrypt_aegis_vault(&vault_json, "leg-pw").unwrap();
+        assert_eq!(dec.groups.len(), 2);
+        let group_ids: HashSet<&str> = dec.groups.iter().map(|g| g.uuid.as_str()).collect();
+        assert_eq!(group_ids.len(), 2);
+        assert_eq!(dec.groups[0].uuid, dup_group_uuid);
+        assert_eq!(dec.extra.get("db_flag"), Some(&json!("kept")));
+    }
+
+    // 2. 17-level distinct historical groups merge losslessly in BOTH orders and preserve db.extra.
+    let prefix_16 = std::iter::repeat_n("lvl", 16).collect::<Vec<_>>().join("/");
+    let path_a = format!("{prefix_16}/alpha");
+    let path_b = format!("{prefix_16}/beta");
+    let make_17_db = |g_uuid: &str, path: &str, e_uuid: &str, extra_key: &str| VaultDb {
+        version: AEGIS_DB_VERSION,
+        groups: vec![VaultGroup {
+            uuid: g_uuid.to_owned(),
+            name: path.to_owned(),
+            extra: BTreeMap::new(),
+        }],
+        entries: vec![make_dummy_entry(e_uuid, vec![g_uuid])],
+        extra: BTreeMap::from([(extra_key.to_owned(), json!(true))]),
+    };
+
+    let mut ab = make_17_db("ga", &path_a, "ea", "ext_a");
+    let summary_ab = merge_vault_db(
+        &mut ab,
+        make_17_db("gb", &path_b, "eb", "ext_b"),
+        ImportConflictPolicy::SkipExisting,
+    );
+    assert_eq!(summary_ab.groups_added, 1);
+    assert_eq!(summary_ab.groups_merged, 0);
+    assert_eq!(ab.groups.len(), 2);
+    assert_eq!(ab.extra.len(), 2);
+    assert_eq!(ab.entries[1].groups, vec!["gb"]);
+
+    let mut sess_ba = VaultSession::new_empty("dev-ba");
+    sess_ba
+        .merge_decrypted_vault_db(
+            make_17_db("gb", &path_b, "eb", "ext_b"),
+            ImportConflictPolicy::SkipExisting,
+            100,
+        )
+        .unwrap();
+    let summary_ba = sess_ba
+        .merge_decrypted_vault_db(
+            make_17_db("ga", &path_a, "ea", "ext_a"),
+            ImportConflictPolicy::SkipExisting,
+            101,
+        )
+        .unwrap();
+    assert_eq!(summary_ba.groups_added, 1);
+    assert_eq!(sess_ba.db().groups.len(), 2);
+    assert_eq!(sess_ba.db().extra.len(), 2);
+
+    // 3. parse_otpauth_uri strictly rejects RFC 3986 invalid signed hex escapes (%+A, %+0).
+    for bad in [
+        format!("otpauth://totp/a%+Ab?secret={RFC_SHA1_BASE32_SECRET}"),
+        format!("otpauth://totp/a%+0b?secret={RFC_SHA1_BASE32_SECRET}"),
+        format!("otpauth://totp/user?issuer=x%-1y&secret={RFC_SHA1_BASE32_SECRET}"),
+    ] {
+        assert!(
+            matches!(parse_otpauth_uri(&bad), Err(CoreError::InvalidOtpAuthUri(_))),
+            "expected InvalidOtpAuthUri for {bad}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 
@@ -9,13 +10,21 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use url::Url;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{CoreError, Result};
-use crate::model::{VaultDb, AEGIS_DB_VERSION};
-use crate::sync::{check_clock_skew, SyncMeta, SYNC_META_SCHEMA_VERSION};
+use crate::folder::group_path_depth_exceeds_max;
+use crate::model::{
+    VaultDb, AEGIS_DB_VERSION, MAX_ICON_BYTES, MAX_NAME_ISSUER_BYTES, MAX_NOTE_BYTES,
+    MAX_VAULT_ENTRIES, MAX_VAULT_GROUPS,
+};
+use crate::otp::MAX_BASE32_SECRET_LEN;
+use crate::sync::{
+    check_clock_skew, SyncEntityKind, SyncMeta, MAX_FOLDER_ORDER_BUCKETS,
+    MAX_FUTURE_TIMESTAMP_DRIFT_SECS, MAX_ORDER_ITEMS, MAX_SYNC_TOMBSTONES, MAX_VCLOCK_ACTORS,
+    MAX_VCLOCK_COUNTER, SYNC_META_SCHEMA_VERSION,
+};
 
 /// Supported LAN sync wire protocol version.
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
@@ -26,7 +35,7 @@ pub const MDNS_SERVICE_TYPE: &str = "_foliokey-sync._tcp.local.";
 /// Maximum permitted length (16 MiB) of a single sync frame body or snapshot envelope.
 pub const MAX_SYNC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum permitted length (64 KiB) of a single Route A signal control frame body.
+/// Maximum permitted length (64 KiB) of a single reverse LAN signaling control frame body.
 pub const MAX_SIGNAL_FRAME_BYTES: usize = 64 * 1024;
 
 /// Maximum permitted JSON payload size (64 KiB) for plaintext handshake control frames.
@@ -129,9 +138,14 @@ fn serialize_zeroizing<T: Serialize>(value: &T, max_bytes: usize) -> Result<Zero
 }
 
 fn decode_fixed_b64<const N: usize>(b64: &str, label: &str) -> Result<[u8; N]> {
+    if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(CoreError::InvalidSyncProtocol(format!(
+            "unexpected whitespace in {label}"
+        )));
+    }
     let decoded = Zeroizing::new(
         STANDARD
-            .decode(b64.trim())
+            .decode(b64)
             .map_err(|e| CoreError::InvalidSyncProtocol(format!("invalid base64 in {label}: {e}")))?,
     );
     if decoded.len() != N {
@@ -149,9 +163,14 @@ fn decode_fixed_b64_zeroizing<const N: usize>(
     b64: &str,
     label: &str,
 ) -> Result<Zeroizing<[u8; N]>> {
+    if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(CoreError::InvalidSyncProtocol(format!(
+            "unexpected whitespace in {label}"
+        )));
+    }
     let decoded = Zeroizing::new(
         STANDARD
-            .decode(b64.trim())
+            .decode(b64)
             .map_err(|e| CoreError::InvalidSyncProtocol(format!("invalid base64 in {label}: {e}")))?,
     );
     if decoded.len() != N {
@@ -163,6 +182,13 @@ fn decode_fixed_b64_zeroizing<const N: usize>(
     let mut out = Zeroizing::new([0u8; N]);
     out.copy_from_slice(&decoded);
     Ok(out)
+}
+
+/// Strictly decodes a 32-byte Base64-encoded handshake nonce, rejecting any ASCII whitespace.
+///
+/// Intended for canonical nonce replay-cache keying (`[u8; SYNC_HANDSHAKE_NONCE_LEN]`).
+pub fn decode_handshake_nonce_b64(b64: &str) -> Result<[u8; SYNC_HANDSHAKE_NONCE_LEN]> {
+    decode_fixed_b64::<SYNC_HANDSHAKE_NONCE_LEN>(b64, "handshake nonce")
 }
 
 fn validate_device_field(value: &str, label: &str) -> Result<()> {
@@ -449,7 +475,7 @@ pub fn read_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
     read_frame_body_len_with_limit(len_prefix, MAX_SYNC_FRAME_BYTES)
 }
 
-/// Validates a 4-byte big-endian Route A signal control frame body length against [`MAX_SIGNAL_FRAME_BYTES`].
+/// Validates a 4-byte big-endian reverse LAN signaling control frame body length against [`MAX_SIGNAL_FRAME_BYTES`].
 pub fn read_signal_frame_body_len(len_prefix: [u8; 4]) -> Result<usize> {
     read_frame_body_len_with_limit(len_prefix, MAX_SIGNAL_FRAME_BYTES)
 }
@@ -467,6 +493,7 @@ pub struct SyncSnapshotEnvelope {
 impl Zeroize for SyncSnapshotEnvelope {
     fn zeroize(&mut self) {
         self.db.zeroize();
+        self.meta.zeroize();
         self.device_id.zeroize();
     }
 }
@@ -478,6 +505,36 @@ impl Drop for SyncSnapshotEnvelope {
 }
 
 impl ZeroizeOnDrop for SyncSnapshotEnvelope {}
+
+fn validate_vclock_map(
+    vc: &std::collections::BTreeMap<String, u64>,
+    rev: u64,
+    label: &str,
+) -> Result<()> {
+    if rev > MAX_VCLOCK_COUNTER {
+        return Err(CoreError::InvalidSyncProtocol(format!(
+            "{label} rev exceeds maximum allowed counter"
+        )));
+    }
+    if vc.len() > MAX_VCLOCK_ACTORS {
+        return Err(CoreError::InvalidSyncProtocol(format!(
+            "{label} vector clock exceeds maximum {MAX_VCLOCK_ACTORS} actors"
+        )));
+    }
+    for (actor, &counter) in vc {
+        if actor.is_empty() || actor.len() > MAX_DEVICE_FIELD_LEN {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "{label} vector clock contains invalid actor id"
+            )));
+        }
+        if counter > MAX_VCLOCK_COUNTER {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "{label} vector clock counter exceeds maximum allowed value"
+            )));
+        }
+    }
+    Ok(())
+}
 
 impl SyncSnapshotEnvelope {
     /// Returns a read-only reference to the contained database.
@@ -510,9 +567,63 @@ impl SyncSnapshotEnvelope {
             });
         }
         let json_str = std::str::from_utf8(bytes)?;
-        let envelope: Self = serde_json::from_str(json_str)?;
+        let envelope: Self = serde_json::from_str(json_str).map_err(|err| {
+            CoreError::InvalidSyncProtocol(format!(
+                "invalid sync snapshot envelope json ({:?} at line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            ))
+        })?;
         envelope.validate()?;
         Ok(envelope)
+    }
+
+    /// Validates structural bounds plus timestamp drift bounds relative to `now_unix`.
+    pub fn validate_for_merge(&self, now_unix: u64) -> Result<()> {
+        self.validate()?;
+        let max_allowed = now_unix.saturating_add(MAX_FUTURE_TIMESTAMP_DRIFT_SECS);
+        if self.sent_at_unix > max_allowed {
+            return Err(CoreError::InvalidSyncProtocol(
+                "envelope sent_at_unix exceeds maximum allowed future drift".to_owned(),
+            ));
+        }
+        for state in self.meta.entries.values() {
+            if state.updated_at > max_allowed {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "entry updated_at exceeds maximum allowed future drift".to_owned(),
+                ));
+            }
+        }
+        for state in self.meta.groups.values() {
+            if state.updated_at > max_allowed {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "group updated_at exceeds maximum allowed future drift".to_owned(),
+                ));
+            }
+        }
+        for tomb in self.meta.tombstones.values() {
+            if tomb.deleted_at > max_allowed {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "tombstone deleted_at exceeds maximum allowed future drift".to_owned(),
+                ));
+            }
+        }
+        if let Some(order) = &self.meta.entry_order {
+            if order.updated_at > max_allowed {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "entry_order updated_at exceeds maximum allowed future drift".to_owned(),
+                ));
+            }
+        }
+        for bucket in self.meta.folder_orders.values() {
+            if bucket.updated_at > max_allowed {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "folder_orders updated_at exceeds maximum allowed future drift".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -522,16 +633,11 @@ impl SyncSnapshotEnvelope {
                 self.protocol_version
             )));
         }
-        if self.device_id.trim().is_empty() {
-            return Err(CoreError::InvalidSyncProtocol(
-                "sync snapshot envelope device_id must not be empty".to_owned(),
-            ));
-        }
+        validate_device_field(&self.device_id, "sync snapshot envelope device_id")?;
         if self.meta.device_id != self.device_id {
-            return Err(CoreError::InvalidSyncProtocol(format!(
-                "sync snapshot envelope meta.device_id '{}' does not match envelope device_id '{}'",
-                self.meta.device_id, self.device_id
-            )));
+            return Err(CoreError::InvalidSyncProtocol(
+                "sync snapshot envelope meta.device_id does not match envelope device_id".to_owned(),
+            ));
         }
         if self.db.version != AEGIS_DB_VERSION {
             return Err(CoreError::UnsupportedDbVersion(self.db.version));
@@ -542,6 +648,135 @@ impl SyncSnapshotEnvelope {
                 self.meta.schema_version
             )));
         }
+
+        if self.db.entries.len() > MAX_VAULT_ENTRIES {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot entry count {} exceeds maximum {MAX_VAULT_ENTRIES}",
+                self.db.entries.len()
+            )));
+        }
+        if self.db.groups.len() > MAX_VAULT_GROUPS {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot group count {} exceeds maximum {MAX_VAULT_GROUPS}",
+                self.db.groups.len()
+            )));
+        }
+        if self.meta.entries.len() > MAX_VAULT_ENTRIES {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot meta entry count {} exceeds maximum {MAX_VAULT_ENTRIES}",
+                self.meta.entries.len()
+            )));
+        }
+        if self.meta.groups.len() > MAX_VAULT_GROUPS {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot meta group count {} exceeds maximum {MAX_VAULT_GROUPS}",
+                self.meta.groups.len()
+            )));
+        }
+        if self.meta.tombstones.len() > MAX_SYNC_TOMBSTONES {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot tombstone count {} exceeds maximum {MAX_SYNC_TOMBSTONES}",
+                self.meta.tombstones.len()
+            )));
+        }
+        if self.meta.folder_orders.len() > MAX_FOLDER_ORDER_BUCKETS {
+            return Err(CoreError::InvalidSyncProtocol(format!(
+                "snapshot folder_orders bucket count {} exceeds maximum {MAX_FOLDER_ORDER_BUCKETS}",
+                self.meta.folder_orders.len()
+            )));
+        }
+        if let Some(order) = &self.meta.entry_order {
+            if order.items.len() > MAX_ORDER_ITEMS {
+                return Err(CoreError::InvalidSyncProtocol(format!(
+                    "snapshot entry_order exceeds maximum {MAX_ORDER_ITEMS} items"
+                )));
+            }
+        }
+        for bucket in self.meta.folder_orders.values() {
+            if bucket.items.len() > MAX_ORDER_ITEMS {
+                return Err(CoreError::InvalidSyncProtocol(format!(
+                    "snapshot folder_orders bucket exceeds maximum {MAX_ORDER_ITEMS} items"
+                )));
+            }
+        }
+
+        let mut seen_entry_uuids: HashSet<&str> = HashSet::with_capacity(self.db.entries.len());
+        for entry in &self.db.entries {
+            let uuid = entry.uuid.as_str();
+            if uuid.trim().is_empty() {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains entry with empty uuid".to_owned(),
+                ));
+            }
+            if !seen_entry_uuids.insert(uuid) {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains duplicate entry uuid".to_owned(),
+                ));
+            }
+            if entry.name.len() > MAX_NAME_ISSUER_BYTES
+                || entry.issuer.len() > MAX_NAME_ISSUER_BYTES
+                || entry.note.len() > MAX_NOTE_BYTES
+                || entry.icon.as_deref().map_or(0, str::len) > MAX_ICON_BYTES
+                || entry.info.secret.expose_secret().len() > MAX_BASE32_SECRET_LEN
+                || entry.groups.len() > MAX_VAULT_GROUPS
+            {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot entry field exceeds maximum allowed length".to_owned(),
+                ));
+            }
+            if self
+                .meta
+                .tombstones
+                .get(uuid)
+                .is_some_and(|t| t.entity_kind == SyncEntityKind::Entry)
+            {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains active entry colliding with entry tombstone".to_owned(),
+                ));
+            }
+        }
+
+        let max_group_name_bytes = MAX_NAME_ISSUER_BYTES * 16;
+        let mut seen_group_uuids: HashSet<&str> = HashSet::with_capacity(self.db.groups.len());
+        for group in &self.db.groups {
+            let uuid = group.uuid.as_str();
+            if uuid.trim().is_empty() {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains group with empty uuid".to_owned(),
+                ));
+            }
+            if !seen_group_uuids.insert(uuid) {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains duplicate group uuid".to_owned(),
+                ));
+            }
+            if group.name.len() > max_group_name_bytes || group_path_depth_exceeds_max(&group.name) {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot group path exceeds maximum allowed length or depth".to_owned(),
+                ));
+            }
+            if self
+                .meta
+                .tombstones
+                .get(uuid)
+                .is_some_and(|t| t.entity_kind == SyncEntityKind::Group)
+            {
+                return Err(CoreError::InvalidSyncProtocol(
+                    "snapshot contains active group colliding with group tombstone".to_owned(),
+                ));
+            }
+        }
+
+        for state in self.meta.entries.values() {
+            validate_vclock_map(&state.vclock, state.rev, "entry")?;
+        }
+        for state in self.meta.groups.values() {
+            validate_vclock_map(&state.vclock, state.rev, "group")?;
+        }
+        for tomb in self.meta.tombstones.values() {
+            validate_vclock_map(&tomb.vclock, tomb.rev, "tombstone")?;
+        }
+
         Ok(())
     }
 }
@@ -621,30 +856,47 @@ impl PairingPayload {
         let prefix = format!("{PAIRING_URI_SCHEME}://{PAIRING_URI_HOST}?data=");
         let mut uri = Zeroizing::new(String::with_capacity(prefix.len() + encoded_len));
         uri.push_str(&prefix);
-        URL_SAFE_NO_PAD.encode_string(&*json_bytes, &mut *uri);
+        URL_SAFE_NO_PAD.encode_string(&*json_bytes, &mut uri);
         Ok(uri)
     }
 
-    /// Parses and validates a `foliokey-pair://v1?data=...` URI.
+    /// Parses and validates a `foliokey-pair://v1?data=...` URI using zero-copy slice parsing.
     pub fn from_uri(uri: &str) -> Result<Self> {
-        let parsed = Url::parse(uri.trim())
-            .map_err(|e| CoreError::InvalidSyncProtocol(format!("malformed pairing URI: {e}")))?;
-        if !parsed.scheme().eq_ignore_ascii_case(PAIRING_URI_SCHEME) {
-            return Err(CoreError::InvalidSyncProtocol(format!(
-                "unsupported pairing URI scheme '{}'",
-                parsed.scheme()
-            )));
+        if uri.len() > MAX_PAIRING_URI_DATA_BYTES + 128 {
+            return Err(CoreError::SyncFrameTooLarge {
+                size: uri.len(),
+                max: MAX_PAIRING_URI_DATA_BYTES + 128,
+            });
         }
-        if parsed.host_str() != Some(PAIRING_URI_HOST) {
+
+        let trimmed = uri.trim();
+        let without_fragment = match trimmed.split_once('#') {
+            Some((before, _)) => before,
+            None => trimmed,
+        };
+        let (scheme, rest) = without_fragment.split_once("://").ok_or_else(|| {
+            CoreError::InvalidSyncProtocol("malformed pairing URI, missing '://'".to_owned())
+        })?;
+        if !scheme.eq_ignore_ascii_case(PAIRING_URI_SCHEME) {
+            return Err(CoreError::InvalidSyncProtocol(
+                "unsupported pairing URI scheme".to_owned(),
+            ));
+        }
+        let (authority_and_path, query_str) = rest.split_once('?').ok_or_else(|| {
+            CoreError::InvalidSyncProtocol("missing query string in pairing URI".to_owned())
+        })?;
+        let host = authority_and_path.trim_end_matches('/');
+        if host != PAIRING_URI_HOST {
             return Err(CoreError::InvalidSyncProtocol(
                 "unsupported pairing URI version host".to_owned(),
             ));
         }
 
-        let data_param = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "data")
-            .map(|(_, v)| Zeroizing::new(v.into_owned()))
+        let data_param = query_str
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "data")
+            .map(|(_, v)| v.trim())
             .ok_or_else(|| {
                 CoreError::InvalidSyncProtocol("missing 'data' parameter in pairing URI".to_owned())
             })?;
@@ -656,11 +908,18 @@ impl PairingPayload {
             });
         }
 
-        let json_bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(data_param.trim()).map_err(|e| {
-            CoreError::InvalidSyncProtocol(format!("invalid base64url in pairing URI: {e}"))
+        let json_bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(data_param).map_err(|_| {
+            CoreError::InvalidSyncProtocol("invalid base64url in pairing URI".to_owned())
         })?);
         let json_str = std::str::from_utf8(&json_bytes)?;
-        let payload: Self = serde_json::from_str(json_str)?;
+        let payload: Self = serde_json::from_str(json_str).map_err(|err| {
+            CoreError::InvalidSyncProtocol(format!(
+                "invalid pairing payload json ({:?} at line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            ))
+        })?;
         payload.validate()?;
         Ok(payload)
     }
@@ -857,6 +1116,99 @@ impl SyncChannelReceiver {
         self.seq = next_seq;
         Ok((frame_type, plaintext))
     }
+
+    /// Decrypts and authenticates a wire frame body in place (zero extra plaintext allocation),
+    /// shifting the authenticated plaintext to index `0`, zeroizing the trailing bytes, and
+    /// truncating `frame_buf` to the plaintext length.
+    ///
+    /// On authentication or validation failure, `frame_buf` is zeroized before returning `Err`.
+    pub fn open_frame_in_place(
+        &mut self,
+        frame_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<SyncFrameType> {
+        let total_len = frame_buf.len();
+        if total_len > MAX_SYNC_FRAME_BYTES {
+            frame_buf.zeroize();
+            return Err(CoreError::SyncFrameTooLarge {
+                size: total_len,
+                max: MAX_SYNC_FRAME_BYTES,
+            });
+        }
+        if total_len < MIN_FRAME_BODY_LEN {
+            frame_buf.zeroize();
+            return Err(CoreError::CorruptedCiphertext(format!(
+                "sync frame body too short: {total_len} bytes"
+            )));
+        }
+
+        let frame_type = match SyncFrameType::try_from(frame_buf[0]) {
+            Ok(ft) => ft,
+            Err(err) => {
+                frame_buf.zeroize();
+                return Err(err);
+            }
+        };
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&frame_buf[1..9]);
+        let seq = u64::from_be_bytes(seq_bytes);
+
+        if seq != self.seq {
+            frame_buf.zeroize();
+            return Err(CoreError::SyncSequenceMismatch {
+                expected: self.seq,
+                actual: seq,
+            });
+        }
+
+        let next_seq = match self.seq.checked_add(1) {
+            Some(v) => v,
+            None => {
+                frame_buf.zeroize();
+                return Err(CoreError::InvalidSyncProtocol(
+                    "inbound frame sequence overflow".to_owned(),
+                ));
+            }
+        };
+
+        let payload_end = total_len - SYNC_TAG_LEN;
+        let mut tag_bytes = [0u8; SYNC_TAG_LEN];
+        tag_bytes.copy_from_slice(&frame_buf[payload_end..]);
+
+        let nonce = SyncChannelCipher::build_nonce(self.dir, seq);
+        let aad = SyncChannelCipher::build_aad(self.dir, frame_type, seq);
+
+        let cipher = match Aes256Gcm::new_from_slice(&*self.key) {
+            Ok(c) => c,
+            Err(e) => {
+                frame_buf.zeroize();
+                return Err(CoreError::CorruptedCiphertext(format!(
+                    "invalid AES-256 key: {e}"
+                )));
+            }
+        };
+
+        if cipher
+            .decrypt_in_place_detached(
+                &Nonce::from(nonce),
+                &aad,
+                &mut frame_buf[FRAME_HEADER_LEN..payload_end],
+                &Tag::from(tag_bytes),
+            )
+            .is_err()
+        {
+            frame_buf.zeroize();
+            return Err(CoreError::SyncAuthFailed(
+                "AES-GCM tag verification failed on sync frame".to_owned(),
+            ));
+        }
+
+        let plain_len = payload_end - FRAME_HEADER_LEN;
+        frame_buf.copy_within(FRAME_HEADER_LEN..payload_end, 0);
+        frame_buf[plain_len..].zeroize();
+        frame_buf.truncate(plain_len);
+        self.seq = next_seq;
+        Ok(frame_type)
+    }
 }
 
 /// Authenticated bidirectional AES-256-GCM frame cipher with monotonic replay protection.
@@ -943,6 +1295,14 @@ impl SyncChannelCipher {
         frame_bytes_without_len_prefix: &[u8],
     ) -> Result<(SyncFrameType, Zeroizing<Vec<u8>>)> {
         self.receiver.open_frame(frame_bytes_without_len_prefix)
+    }
+
+    /// Decrypts and authenticates a wire frame body in place using [`SyncChannelReceiver::open_frame_in_place`].
+    pub fn open_frame_in_place(
+        &mut self,
+        frame_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<SyncFrameType> {
+        self.receiver.open_frame_in_place(frame_buf)
     }
 }
 
@@ -1076,6 +1436,10 @@ fn build_pair_init_transcript(
     Ok(buf)
 }
 
+type DerivedKey = Zeroizing<[u8; SYNC_KEY_LEN]>;
+type PairSessionKeys = (DerivedKey, DerivedKey);
+type ChannelSessionKeys = (DerivedKey, DerivedKey, DerivedKey);
+
 fn derive_pair_session_keys(
     pair_token: &[u8; SYNC_KEY_LEN],
     dh_shared: &[u8; SYNC_KEY_LEN],
@@ -1083,7 +1447,7 @@ fn derive_pair_session_keys(
     server_nonce: &[u8; SYNC_HANDSHAKE_NONCE_LEN],
     client_device_id: &str,
     server_device_id: &str,
-) -> Result<(Zeroizing<[u8; SYNC_KEY_LEN]>, Zeroizing<[u8; SYNC_KEY_LEN]>)> {
+) -> Result<PairSessionKeys> {
     let mut salt = [0u8; SYNC_HANDSHAKE_NONCE_LEN * 2];
     salt[..SYNC_HANDSHAKE_NONCE_LEN].copy_from_slice(client_nonce);
     salt[SYNC_HANDSHAKE_NONCE_LEN..].copy_from_slice(server_nonce);
@@ -1254,7 +1618,7 @@ pub fn server_handle_pair_init(
         server_device_id,
     )?;
 
-    let link_key_b64 = Zeroizing::new(STANDARD.encode(&*link_key));
+    let link_key_b64 = Zeroizing::new(STANDARD.encode(*link_key));
     let grant = PairGrantPayload {
         link_key_b64: link_key_b64.as_str().to_owned(),
         server_device_id: server_device_id.to_owned(),
@@ -1549,11 +1913,7 @@ fn derive_domain_channel_keys(
     server_nonce: &[u8; SYNC_HANDSHAKE_NONCE_LEN],
     client_device_id: &str,
     server_device_id: &str,
-) -> Result<(
-    Zeroizing<[u8; SYNC_KEY_LEN]>,
-    Zeroizing<[u8; SYNC_KEY_LEN]>,
-    Zeroizing<[u8; SYNC_KEY_LEN]>,
-)> {
+) -> Result<ChannelSessionKeys> {
     let mut salt = [0u8; SYNC_HANDSHAKE_NONCE_LEN * 2];
     salt[..SYNC_HANDSHAKE_NONCE_LEN].copy_from_slice(client_nonce);
     salt[SYNC_HANDSHAKE_NONCE_LEN..].copy_from_slice(server_nonce);

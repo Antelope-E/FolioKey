@@ -24,6 +24,7 @@ export function ImportExportModal({
   onToast,
 }: ImportExportModalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const probeSeqRef = useRef(0);
   const [filePath, setFilePath] = useState("");
   const [fileName, setFileName] = useState("");
   const [encrypted, setEncrypted] = useState<boolean | null>(null);
@@ -36,19 +37,22 @@ export function ImportExportModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleClose = useCallback(() => {
+    if (busy) {
+      return;
+    }
     setPassword("");
     setConfirmPassword("");
     const root = containerRef.current;
     if (root) {
-      const fields = root.querySelectorAll<
-        HTMLInputElement | HTMLTextAreaElement
-      >("input, textarea");
+      const fields = root.querySelectorAll<HTMLInputElement>(
+        'input[type="password"]'
+      );
       for (const el of fields) {
         el.value = "";
       }
     }
     onClose();
-  }, [onClose]);
+  }, [busy, onClose]);
 
   // DOM-level secret input wipe on forced unmount
   useLayoutEffect(() => {
@@ -73,10 +77,14 @@ export function ImportExportModal({
   }, []);
 
   const probeSelectedFile = useCallback(async (chosen: string) => {
+    const seq = ++probeSeqRef.current;
     setErrorMsg(null);
     setSummary(null);
     try {
       const probed = await probeAegisFile(chosen);
+      if (seq !== probeSeqRef.current) {
+        return;
+      }
       setFilePath(chosen);
       setFileName(probed.file_name);
       setEncrypted(probed.encrypted);
@@ -84,6 +92,9 @@ export function ImportExportModal({
         setPassword("");
       }
     } catch (err) {
+      if (seq !== probeSeqRef.current) {
+        return;
+      }
       setErrorMsg(`文件解析失败: ${String(err)}`);
     }
   }, []);
@@ -115,7 +126,7 @@ export function ImportExportModal({
       })
       .then((fn) => {
         if (disposed) {
-          fn();
+          Promise.resolve(fn()).catch(() => {});
         } else {
           unlisten = fn;
         }
@@ -125,7 +136,7 @@ export function ImportExportModal({
     return () => {
       disposed = true;
       if (unlisten) {
-        unlisten();
+        Promise.resolve(unlisten()).catch(() => {});
       }
     };
   }, [mode, probeSelectedFile]);
@@ -235,8 +246,9 @@ export function ImportExportModal({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={handleClose}
-            className="p-1 rounded-md text-inkSub hover:text-ink hover:bg-line/[0.06] transition-colors"
+            className="p-1 rounded-md text-inkSub hover:text-ink hover:bg-line/[0.06] disabled:opacity-45 transition-colors"
             aria-label="关闭导入导出弹窗"
           >
             <X className="h-4 w-4" />
@@ -386,8 +398,9 @@ export function ImportExportModal({
                 <>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={handleClose}
-                    className="rounded-lg border border-line/15 bg-card hover:bg-cardHover px-4 py-1.5 text-inkSub hover:text-ink transition-colors"
+                    className="rounded-lg border border-line/15 bg-card hover:bg-cardHover disabled:opacity-50 px-4 py-1.5 text-inkSub hover:text-ink transition-colors"
                   >
                     取消
                   </button>
@@ -455,8 +468,9 @@ export function ImportExportModal({
             <div className="pt-2 flex justify-end gap-2 border-t border-line/10">
               <button
                 type="button"
+                disabled={busy}
                 onClick={handleClose}
-                className="rounded-lg border border-line/15 bg-card hover:bg-cardHover px-4 py-1.5 text-inkSub hover:text-ink transition-colors"
+                className="rounded-lg border border-line/15 bg-card hover:bg-cardHover disabled:opacity-50 px-4 py-1.5 text-inkSub hover:text-ink transition-colors"
               >
                 取消
               </button>

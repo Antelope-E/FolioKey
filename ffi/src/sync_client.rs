@@ -15,15 +15,20 @@ use foliokey_core::{
     MSG_SIGNAL_ACCEPT, MSG_SIGNAL_INIT, MSG_SYNC_ACCEPT, MSG_SYNC_INIT, SYNC_KEY_LEN,
 };
 use serde::Serialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{FfiError, FfiPairedPeerResult, FfiSignalEvent};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const PAIRING_TOTAL_DEADLINE: Duration = Duration::from_secs(15);
+const SYNC_EXCHANGE_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
+const SYNC_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+const SIGNAL_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
 const SIGNAL_BYE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const SIGNAL_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 25_000;
+const READ_CHUNK_SIZE: usize = 64 * 1024;
 #[cfg(windows)]
 const SIGNAL_POLL_MAX_MS: u64 = 100;
 #[cfg(not(windows))]
@@ -34,6 +39,123 @@ fn map_net_io(err: std::io::Error) -> FfiError {
     FfiError::NetworkError {
         detail: err.to_string(),
     }
+}
+
+fn remaining_or_timeout(deadline: Instant, op: &str) -> Result<Duration, FfiError> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(FfiError::NetworkError {
+            detail: format!("{op} deadline exceeded"),
+        }),
+    }
+}
+
+fn bounded_frame_deadline(total_deadline: Instant, frame_deadline: Duration) -> Instant {
+    let per_frame = Instant::now() + frame_deadline;
+    if per_frame < total_deadline {
+        per_frame
+    } else {
+        total_deadline
+    }
+}
+
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> Result<(), FfiError> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let rem = remaining_or_timeout(deadline, "write")?;
+        stream.set_write_timeout(Some(rem)).map_err(map_net_io)?;
+        match stream.write(&data[pos..]) {
+            Ok(0) => {
+                return Err(FfiError::NetworkError {
+                    detail: "stream closed unexpectedly while writing".to_owned(),
+                });
+            }
+            Ok(n) => pos += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let _ = remaining_or_timeout(deadline, "write")?;
+                return Err(FfiError::NetworkError {
+                    detail: "write timed out".to_owned(),
+                });
+            }
+            Err(err) => return Err(map_net_io(err)),
+        }
+    }
+    let rem = remaining_or_timeout(deadline, "flush")?;
+    stream.set_write_timeout(Some(rem)).map_err(map_net_io)?;
+    stream.flush().map_err(map_net_io)
+}
+
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), FfiError> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let rem = remaining_or_timeout(deadline, "read")?;
+        stream.set_read_timeout(Some(rem)).map_err(map_net_io)?;
+        match stream.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(FfiError::NetworkError {
+                    detail: "stream closed unexpectedly by peer".to_owned(),
+                });
+            }
+            Ok(n) => pos += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let _ = remaining_or_timeout(deadline, "read")?;
+                return Err(FfiError::NetworkError {
+                    detail: "read timed out".to_owned(),
+                });
+            }
+            Err(err) => return Err(map_net_io(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Reads exactly `total_len` bytes progressively in 64 KiB chunks under a strict wall-clock
+/// deadline so a malicious 4-byte length prefix can never trigger a multi-megabyte upfront allocation.
+fn read_exact_chunked_with_deadline(
+    stream: &mut TcpStream,
+    total_len: usize,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>, FfiError> {
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len.min(READ_CHUNK_SIZE)));
+    let mut chunk = Zeroizing::new(vec![0u8; total_len.min(READ_CHUNK_SIZE)]);
+
+    while out.len() < total_len {
+        let rem = remaining_or_timeout(deadline, "read")?;
+        stream.set_read_timeout(Some(rem)).map_err(map_net_io)?;
+        let want = (total_len - out.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => {
+                chunk.zeroize();
+                return Err(FfiError::NetworkError {
+                    detail: "stream closed unexpectedly by peer".to_owned(),
+                });
+            }
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let _ = remaining_or_timeout(deadline, "read")?;
+                chunk.zeroize();
+                return Err(FfiError::NetworkError {
+                    detail: "read timed out".to_owned(),
+                });
+            }
+            Err(err) => {
+                chunk.zeroize();
+                return Err(map_net_io(err));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Connects to the first reachable address among `hosts` on `port` using blocking TCP.
@@ -98,40 +220,36 @@ pub fn connect_first_reachable(hosts: &[String], port: u16) -> Result<TcpStream,
     })
 }
 
-fn write_handshake_frame<T: Serialize>(
+fn write_handshake_frame_with_deadline<T: Serialize>(
     stream: &mut TcpStream,
     kind: u8,
     payload: &T,
+    deadline: Instant,
 ) -> Result<(), FfiError> {
     let frame = encode_handshake_frame(kind, payload)?;
-    stream.write_all(&frame).map_err(map_net_io)?;
-    stream.flush().map_err(map_net_io)?;
-    Ok(())
+    write_all_with_deadline(stream, &frame, deadline)
 }
 
-fn read_handshake_frame(stream: &mut TcpStream) -> Result<(u8, Zeroizing<Vec<u8>>), FfiError> {
+fn read_handshake_frame_with_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(u8, Zeroizing<Vec<u8>>), FfiError> {
     let mut header = [0u8; HANDSHAKE_HEADER_LEN];
-    stream.read_exact(&mut header).map_err(map_net_io)?;
+    read_exact_with_deadline(stream, &mut header, deadline)?;
     let (kind, len) = decode_handshake_header(header)?;
-    let mut body = Zeroizing::new(vec![0u8; len]);
-    stream.read_exact(&mut body).map_err(map_net_io)?;
+    let body = read_exact_chunked_with_deadline(stream, len, deadline)?;
     Ok((kind, body))
 }
 
-fn write_wire_bytes(stream: &mut TcpStream, wire_bytes: &[u8]) -> Result<(), FfiError> {
-    stream.write_all(wire_bytes).map_err(map_net_io)?;
-    stream.flush().map_err(map_net_io)?;
-    Ok(())
-}
-
-fn write_encrypted_frame(
+fn write_encrypted_frame_with_deadline(
     stream: &mut TcpStream,
     cipher: &mut SyncChannelCipher,
     frame_type: SyncFrameType,
     plaintext: &[u8],
+    deadline: Instant,
 ) -> Result<(), FfiError> {
     let frame = Zeroizing::new(cipher.seal_frame(frame_type, plaintext)?);
-    write_wire_bytes(stream, &frame)
+    write_all_with_deadline(stream, &frame, deadline)
 }
 
 fn write_encrypted_sender_frame(
@@ -141,20 +259,21 @@ fn write_encrypted_sender_frame(
     plaintext: &[u8],
 ) -> Result<(), FfiError> {
     let frame = Zeroizing::new(sender.seal_frame(frame_type, plaintext)?);
-    write_wire_bytes(stream, &frame)
+    stream.write_all(&frame).map_err(map_net_io)?;
+    stream.flush().map_err(map_net_io)
 }
 
-fn read_encrypted_frame(
+fn read_encrypted_frame_with_deadline(
     stream: &mut TcpStream,
     cipher: &mut SyncChannelCipher,
+    deadline: Instant,
 ) -> Result<(SyncFrameType, Zeroizing<Vec<u8>>), FfiError> {
     let mut len_prefix = [0u8; 4];
-    stream.read_exact(&mut len_prefix).map_err(map_net_io)?;
+    read_exact_with_deadline(stream, &mut len_prefix, deadline)?;
     let body_len = read_frame_body_len(len_prefix)?;
-    let mut body = Zeroizing::new(vec![0u8; body_len]);
-    stream.read_exact(&mut body).map_err(map_net_io)?;
-    let (frame_type, plain) = cipher.open_frame(&body)?;
-    Ok((frame_type, plain))
+    let mut body = read_exact_chunked_with_deadline(stream, body_len, deadline)?;
+    let frame_type = cipher.open_frame_in_place(&mut body)?;
+    Ok((frame_type, body))
 }
 
 fn map_remote_error_body(bytes: &[u8]) -> FfiError {
@@ -168,30 +287,37 @@ fn map_remote_error_body(bytes: &[u8]) -> FfiError {
             },
         },
         Err(err) => FfiError::ProtocolError {
-            detail: format!("malformed remote error frame: {err}"),
+            detail: format!(
+                "malformed remote error frame ({:?} at line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            ),
         },
     }
 }
 
-/// Runs the `v1` pairing handshake against a desktop host from a scanned `foliokey-pair://` URI.
-pub fn execute_pairing(
+/// Runs the `v1` pairing handshake with an explicit total wall-clock deadline.
+pub fn execute_pairing_with_deadline(
     uri: &str,
     client_device_id: &str,
     client_device_name: &str,
     now_unix: u64,
+    total_deadline: Duration,
 ) -> Result<FfiPairedPeerResult, FfiError> {
     let payload = PairingPayload::from_uri(uri)?;
     if payload.is_expired(now_unix) {
         return Err(FfiError::PairingExpired);
     }
 
+    let mut stream = connect_first_reachable(&payload.hosts, payload.port)?;
+    let deadline = Instant::now() + total_deadline;
+
     let (init_msg, client_state) =
         client_build_pair_init(&payload, client_device_id, client_device_name, now_unix)?;
+    write_handshake_frame_with_deadline(&mut stream, MSG_PAIR_INIT, &init_msg, deadline)?;
 
-    let mut stream = connect_first_reachable(&payload.hosts, payload.port)?;
-    write_handshake_frame(&mut stream, MSG_PAIR_INIT, &init_msg)?;
-
-    let (kind, body) = read_handshake_frame(&mut stream)?;
+    let (kind, body) = read_handshake_frame_with_deadline(&mut stream, deadline)?;
     if kind == MSG_HANDSHAKE_ERROR {
         return Err(map_remote_error_body(&body));
     }
@@ -203,7 +329,12 @@ pub fn execute_pairing(
 
     let resp: PairResponseMessage =
         serde_json::from_slice(&body).map_err(|e| FfiError::ProtocolError {
-            detail: format!("invalid PairResponseMessage: {e}"),
+            detail: format!(
+                "invalid PairResponseMessage ({:?} at line {}, column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            ),
         })?;
     let cred = client_finish_pairing(client_state, &resp)?;
 
@@ -215,10 +346,28 @@ pub fn execute_pairing(
     })
 }
 
+/// Runs the `v1` pairing handshake against a desktop host from a scanned `foliokey-pair://` URI.
+pub fn execute_pairing(
+    uri: &str,
+    client_device_id: &str,
+    client_device_name: &str,
+    now_unix: u64,
+) -> Result<FfiPairedPeerResult, FfiError> {
+    execute_pairing_with_deadline(
+        uri,
+        client_device_id,
+        client_device_name,
+        now_unix,
+        PAIRING_TOTAL_DEADLINE,
+    )
+}
+
 /// Holds an authenticated encrypted TCP channel waiting to send final `SyncAckPayload::ok()`.
 pub struct SyncExchangeConnection {
     stream: TcpStream,
     cipher: SyncChannelCipher,
+    total_deadline: Instant,
+    frame_deadline: Duration,
 }
 
 impl SyncExchangeConnection {
@@ -229,12 +378,105 @@ impl SyncExchangeConnection {
                 detail: format!("failed to serialize SyncAckPayload: {e}"),
             }
         })?);
-        write_encrypted_frame(
+        let deadline = bounded_frame_deadline(self.total_deadline, self.frame_deadline);
+        write_encrypted_frame_with_deadline(
             &mut self.stream,
             &mut self.cipher,
             SyncFrameType::SyncAck,
             &ack_bytes,
+            deadline,
         )
+    }
+}
+
+/// Runs the `v1` routine sync exchange with post-connect clock sampling, explicit wall-clock
+/// deadlines, progressive 64 KiB chunked reads, and in-place AEAD decryption.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_exchange_with_clock<F: Fn() -> u64>(
+    hosts: &[String],
+    port: u16,
+    local_device_id: &str,
+    expected_server_device_id: &str,
+    link_key: &[u8; SYNC_KEY_LEN],
+    local_envelope_bytes: &[u8],
+    clock: F,
+    total_deadline: Duration,
+    frame_deadline: Duration,
+) -> Result<(SyncSnapshotEnvelope, SyncExchangeConnection), FfiError> {
+    // Connect first so multi-host fallback latency does not trigger false clock-skew rejections.
+    let mut stream = connect_first_reachable(hosts, port)?;
+    let total_dl = Instant::now() + total_deadline;
+
+    let init_now = clock();
+    let (init_msg, client_state) = client_build_sync_init(
+        link_key,
+        local_device_id,
+        expected_server_device_id,
+        init_now,
+    )?;
+
+    let dl = bounded_frame_deadline(total_dl, frame_deadline);
+    write_handshake_frame_with_deadline(&mut stream, MSG_SYNC_INIT, &init_msg, dl)?;
+
+    let dl = bounded_frame_deadline(total_dl, frame_deadline);
+    let (kind, body) = read_handshake_frame_with_deadline(&mut stream, dl)?;
+    if kind == MSG_HANDSHAKE_ERROR {
+        return Err(map_remote_error_body(&body));
+    }
+    if kind != MSG_SYNC_ACCEPT {
+        return Err(FfiError::ProtocolError {
+            detail: format!("unexpected sync accept frame kind: 0x{kind:02x}"),
+        });
+    }
+
+    let accept: SyncAcceptMessage =
+        serde_json::from_slice(&body).map_err(|e| FfiError::ProtocolError {
+            detail: format!(
+                "invalid SyncAcceptMessage ({:?} at line {}, column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            ),
+        })?;
+    let verify_now = clock();
+    let mut cipher =
+        client_finish_sync_handshake(client_state, &accept, verify_now, DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+
+    let dl = bounded_frame_deadline(total_dl, frame_deadline);
+    write_encrypted_frame_with_deadline(
+        &mut stream,
+        &mut cipher,
+        SyncFrameType::SnapshotEnvelope,
+        local_envelope_bytes,
+        dl,
+    )?;
+
+    let dl = bounded_frame_deadline(total_dl, frame_deadline);
+    let (frame_type, plain) = read_encrypted_frame_with_deadline(&mut stream, &mut cipher, dl)?;
+    match frame_type {
+        SyncFrameType::SnapshotEnvelope => {
+            let remote_env = SyncSnapshotEnvelope::decode_and_validate(&plain)?;
+            remote_env.validate_for_merge(clock())?;
+            if remote_env.device_id != expected_server_device_id {
+                return Err(FfiError::SyncAuthFailed);
+            }
+            Ok((
+                remote_env,
+                SyncExchangeConnection {
+                    stream,
+                    cipher,
+                    total_deadline: total_dl,
+                    frame_deadline,
+                },
+            ))
+        }
+        SyncFrameType::SyncError => Err(map_remote_error_body(&plain)),
+        SyncFrameType::SyncAck => Err(FfiError::ProtocolError {
+            detail: "unexpected SyncAck frame from server".to_owned(),
+        }),
+        other => Err(FfiError::ProtocolError {
+            detail: format!("unexpected sync frame type: {other:?}"),
+        }),
     }
 }
 
@@ -249,57 +491,18 @@ pub fn execute_sync_exchange(
     local_envelope_bytes: &[u8],
     now_unix: u64,
 ) -> Result<(SyncSnapshotEnvelope, SyncExchangeConnection), FfiError> {
-    let (init_msg, client_state) = client_build_sync_init(
-        link_key,
+    let started = Instant::now();
+    execute_sync_exchange_with_clock(
+        hosts,
+        port,
         local_device_id,
         expected_server_device_id,
-        now_unix,
-    )?;
-
-    let mut stream = connect_first_reachable(hosts, port)?;
-    write_handshake_frame(&mut stream, MSG_SYNC_INIT, &init_msg)?;
-
-    let (kind, body) = read_handshake_frame(&mut stream)?;
-    if kind == MSG_HANDSHAKE_ERROR {
-        return Err(map_remote_error_body(&body));
-    }
-    if kind != MSG_SYNC_ACCEPT {
-        return Err(FfiError::ProtocolError {
-            detail: format!("unexpected sync accept frame kind: 0x{kind:02x}"),
-        });
-    }
-
-    let accept: SyncAcceptMessage =
-        serde_json::from_slice(&body).map_err(|e| FfiError::ProtocolError {
-            detail: format!("invalid SyncAcceptMessage: {e}"),
-        })?;
-    let mut cipher =
-        client_finish_sync_handshake(client_state, &accept, now_unix, DEFAULT_MAX_CLOCK_SKEW_SECS)?;
-
-    write_encrypted_frame(
-        &mut stream,
-        &mut cipher,
-        SyncFrameType::SnapshotEnvelope,
+        link_key,
         local_envelope_bytes,
-    )?;
-
-    let (frame_type, plain) = read_encrypted_frame(&mut stream, &mut cipher)?;
-    match frame_type {
-        SyncFrameType::SnapshotEnvelope => {
-            let remote_env = SyncSnapshotEnvelope::decode_and_validate(&plain)?;
-            if remote_env.device_id != expected_server_device_id {
-                return Err(FfiError::SyncAuthFailed);
-            }
-            Ok((remote_env, SyncExchangeConnection { stream, cipher }))
-        }
-        SyncFrameType::SyncError => Err(map_remote_error_body(&plain)),
-        SyncFrameType::SyncAck => Err(FfiError::ProtocolError {
-            detail: "unexpected SyncAck frame from server".to_owned(),
-        }),
-        other => Err(FfiError::ProtocolError {
-            detail: format!("unexpected sync frame type: {other:?}"),
-        }),
-    }
+        move || now_unix.saturating_add(started.elapsed().as_secs()),
+        SYNC_EXCHANGE_TOTAL_DEADLINE,
+        SYNC_FRAME_DEADLINE,
+    )
 }
 
 struct SignalSendState {
@@ -325,26 +528,30 @@ pub struct SignalConnection {
 
 impl SignalConnection {
     /// Connects to the first reachable desktop host and completes the domain-separated
-    /// `MSG_SIGNAL_INIT` / `MSG_SIGNAL_ACCEPT` handshake.
-    pub fn connect(
+    /// `MSG_SIGNAL_INIT` / `MSG_SIGNAL_ACCEPT` handshake using `clock` and an explicit
+    /// `handshake_deadline`, resetting `SO_SNDTIMEO` back to `IO_TIMEOUT` once established.
+    pub fn connect_with_clock_and_deadline<F: Fn() -> u64>(
         hosts: &[String],
         port: u16,
         local_device_id: &str,
         expected_server_device_id: &str,
         link_key: &[u8; SYNC_KEY_LEN],
-        now_unix: u64,
+        clock: F,
+        handshake_deadline: Duration,
     ) -> Result<Self, FfiError> {
+        let mut stream = connect_first_reachable(hosts, port)?;
+        let deadline = Instant::now() + handshake_deadline;
+
         let (init_msg, client_state) = client_build_signal_init(
             link_key,
             local_device_id,
             expected_server_device_id,
-            now_unix,
+            clock(),
         )?;
 
-        let mut stream = connect_first_reachable(hosts, port)?;
-        write_handshake_frame(&mut stream, MSG_SIGNAL_INIT, &init_msg)?;
+        write_handshake_frame_with_deadline(&mut stream, MSG_SIGNAL_INIT, &init_msg, deadline)?;
 
-        let (kind, body) = read_handshake_frame(&mut stream)?;
+        let (kind, body) = read_handshake_frame_with_deadline(&mut stream, deadline)?;
         if kind == MSG_HANDSHAKE_ERROR {
             return Err(map_remote_error_body(&body));
         }
@@ -356,15 +563,25 @@ impl SignalConnection {
 
         let accept: SyncAcceptMessage =
             serde_json::from_slice(&body).map_err(|e| FfiError::ProtocolError {
-                detail: format!("invalid SyncAcceptMessage on signal channel: {e}"),
+                detail: format!(
+                    "invalid SyncAcceptMessage on signal channel ({:?} at line {}, column {})",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                ),
             })?;
         let cipher = client_finish_signal_handshake(
             client_state,
             &accept,
-            now_unix,
+            clock(),
             DEFAULT_MAX_CLOCK_SKEW_SECS,
         )?;
         let (send_cipher, recv_cipher) = cipher.into_split();
+
+        // Reset write timeout so a near-deadline handshake residual never truncates heartbeats.
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(map_net_io)?;
 
         let send_stream = stream.try_clone().map_err(map_net_io)?;
         let shutdown_stream = stream.try_clone().map_err(map_net_io)?;
@@ -386,7 +603,62 @@ impl SignalConnection {
         })
     }
 
-    fn send_frame(&self, frame_type: SyncFrameType, plaintext: &[u8], update_ping: bool) -> Result<(), FfiError> {
+    /// Connects to the first reachable desktop host and completes the domain-separated
+    /// `MSG_SIGNAL_INIT` / `MSG_SIGNAL_ACCEPT` handshake using `clock` sampled post-connect.
+    pub fn connect_with_clock<F: Fn() -> u64>(
+        hosts: &[String],
+        port: u16,
+        local_device_id: &str,
+        expected_server_device_id: &str,
+        link_key: &[u8; SYNC_KEY_LEN],
+        clock: F,
+    ) -> Result<Self, FfiError> {
+        Self::connect_with_clock_and_deadline(
+            hosts,
+            port,
+            local_device_id,
+            expected_server_device_id,
+            link_key,
+            clock,
+            SIGNAL_HANDSHAKE_DEADLINE,
+        )
+    }
+
+    /// Returns the currently configured write timeout on the signaling sender socket.
+    pub fn sender_write_timeout(&self) -> Result<Option<Duration>, FfiError> {
+        let guard = self.sender.lock().map_err(|_| FfiError::InternalError {
+            detail: "signal sender lock poisoned".to_owned(),
+        })?;
+        guard.stream.write_timeout().map_err(map_net_io)
+    }
+
+    /// Connects to the first reachable desktop host and completes the domain-separated
+    /// `MSG_SIGNAL_INIT` / `MSG_SIGNAL_ACCEPT` handshake.
+    pub fn connect(
+        hosts: &[String],
+        port: u16,
+        local_device_id: &str,
+        expected_server_device_id: &str,
+        link_key: &[u8; SYNC_KEY_LEN],
+        now_unix: u64,
+    ) -> Result<Self, FfiError> {
+        let started = Instant::now();
+        Self::connect_with_clock(
+            hosts,
+            port,
+            local_device_id,
+            expected_server_device_id,
+            link_key,
+            move || now_unix.saturating_add(started.elapsed().as_secs()),
+        )
+    }
+
+    fn send_frame(
+        &self,
+        frame_type: SyncFrameType,
+        plaintext: &[u8],
+        update_ping: bool,
+    ) -> Result<(), FfiError> {
         let mut guard = self.sender.lock().map_err(|_| FfiError::InternalError {
             detail: "signal sender lock poisoned".to_owned(),
         })?;
@@ -453,19 +725,29 @@ impl SignalConnection {
                 return Ok(FfiSignalEvent::Closed);
             }
             let body_len = read_signal_frame_body_len(len_prefix)?;
-            let mut body = Zeroizing::new(vec![0u8; body_len]);
-            if !self.read_exact_interruptible(&mut recv_guard, &mut body, heartbeat_interval)? {
+            let mut body = Zeroizing::new(Vec::with_capacity(body_len.min(4096)));
+            if !self.read_chunked_interruptible(
+                &mut recv_guard,
+                &mut body,
+                body_len,
+                heartbeat_interval,
+            )? {
                 return Ok(FfiSignalEvent::Closed);
             }
 
-            let (frame_type, plain) = recv_guard.cipher.open_frame(&body)?;
+            let frame_type = recv_guard.cipher.open_frame_in_place(&mut body)?;
             recv_guard.last_inbound = Instant::now();
 
             match frame_type {
                 SyncFrameType::SyncTrigger => {
                     let payload: SyncTriggerPayload =
-                        serde_json::from_slice(&plain).map_err(|e| FfiError::ProtocolError {
-                            detail: format!("invalid SyncTriggerPayload: {e}"),
+                        serde_json::from_slice(&body).map_err(|e| FfiError::ProtocolError {
+                            detail: format!(
+                                "invalid SyncTriggerPayload ({:?} at line {}, column {})",
+                                e.classify(),
+                                e.line(),
+                                e.column()
+                            ),
                         })?;
                     return Ok(FfiSignalEvent::SyncTrigger {
                         trigger_id: payload.trigger_id,
@@ -487,7 +769,7 @@ impl SignalConnection {
                 SyncFrameType::SyncError => {
                     self.closed.store(true, Ordering::SeqCst);
                     let _ = self.shutdown_stream.shutdown(Shutdown::Both);
-                    return Err(map_remote_error_body(&plain));
+                    return Err(map_remote_error_body(&body));
                 }
                 other => {
                     return Err(FfiError::ProtocolError {
@@ -496,6 +778,29 @@ impl SignalConnection {
                 }
             }
         }
+    }
+
+    fn read_chunked_interruptible(
+        &self,
+        recv_guard: &mut SignalRecvState,
+        out: &mut Zeroizing<Vec<u8>>,
+        total_len: usize,
+        heartbeat_interval: Duration,
+    ) -> Result<bool, FfiError> {
+        let mut chunk = Zeroizing::new(vec![0u8; total_len.min(4096)]);
+        while out.len() < total_len {
+            let want = (total_len - out.len()).min(chunk.len());
+            if !self.read_exact_interruptible(
+                recv_guard,
+                &mut chunk[..want],
+                heartbeat_interval,
+            )? {
+                chunk.zeroize();
+                return Ok(false);
+            }
+            out.extend_from_slice(&chunk[..want]);
+        }
+        Ok(true)
     }
 
     fn read_exact_interruptible(

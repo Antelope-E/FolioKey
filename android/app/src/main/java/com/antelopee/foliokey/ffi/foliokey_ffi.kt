@@ -780,6 +780,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -859,6 +861,8 @@ fun uniffi_foliokey_ffi_checksum_constructor_foliokeysession_create_new_vault(
 ): Short
 fun uniffi_foliokey_ffi_checksum_constructor_foliokeysession_open_vault(
 ): Short
+fun uniffi_foliokey_ffi_checksum_constructor_foliokeysession_open_vault_rebuild_sync_meta(
+): Short
 fun ffi_foliokey_ffi_uniffi_contract_version(
 ): Int
 
@@ -925,6 +929,8 @@ fun uniffi_foliokey_ffi_fn_free_foliokeysession(`ptr`: Pointer,uniffi_out_err: U
 fun uniffi_foliokey_ffi_fn_constructor_foliokeysession_create_new_vault(`dataDir`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_foliokey_ffi_fn_constructor_foliokeysession_open_vault(`dataDir`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
+fun uniffi_foliokey_ffi_fn_constructor_foliokeysession_open_vault_rebuild_sync_meta(`dataDir`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_foliokey_ffi_fn_method_foliokeysession_add_entry(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1130,7 +1136,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_add_entry_from_otpauth_uri() != 26445.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_change_password() != 35261.toShort()) {
+    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_change_password() != 3513.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_delete_entry() != 41675.toShort()) {
@@ -1172,7 +1178,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_list_entries() != 34723.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_lock() != 45546.toShort()) {
+    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_lock() != 20821.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_rename_folder() != 16652.toShort()) {
@@ -1190,7 +1196,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_toggle_favorite() != 13393.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_update_entry() != 48006.toShort()) {
+    if (lib.uniffi_foliokey_ffi_checksum_method_foliokeysession_update_entry() != 62608.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_foliokey_ffi_checksum_constructor_ffisignalclient_connect() != 47477.toShort()) {
@@ -1199,7 +1205,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_foliokey_ffi_checksum_constructor_foliokeysession_create_new_vault() != 8383.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_foliokey_ffi_checksum_constructor_foliokeysession_open_vault() != 60537.toShort()) {
+    if (lib.uniffi_foliokey_ffi_checksum_constructor_foliokeysession_open_vault() != 23212.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_foliokey_ffi_checksum_constructor_foliokeysession_open_vault_rebuild_sync_meta() != 40288.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1613,7 +1622,7 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
- * Persistent Route A LAN signaling client with zeroized link key and fast cross-thread shutdown.
+ * Persistent reverse LAN signaling client with zeroized link key and fast cross-thread shutdown.
  */
 public interface FfiSignalClientInterface {
     
@@ -1631,7 +1640,7 @@ public interface FfiSignalClientInterface {
 }
 
 /**
- * Persistent Route A LAN signaling client with zeroized link key and fast cross-thread shutdown.
+ * Persistent reverse LAN signaling client with zeroized link key and fast cross-thread shutdown.
  */
 open class FfiSignalClient: Disposable, AutoCloseable, FfiSignalClientInterface
 {
@@ -1912,7 +1921,9 @@ public interface FolioKeySessionInterface {
     fun `addEntryFromOtpauthUri`(`uri`: kotlin.String, `groups`: List<kotlin.String>): FfiVaultEntry
     
     /**
-     * Changes the vault master password and atomically re-encrypts `vault.aegis.json` and `sync_meta.enc`.
+     * Changes the vault master password and atomically re-encrypts `vault.aegis.json` and
+     * `sync_meta.enc` with rollback safety, committing in-memory credentials before rotating
+     * managed backups.
      */
     fun `changePassword`(`currentPassword`: kotlin.String, `newPassword`: kotlin.String)
     
@@ -1982,7 +1993,8 @@ public interface FolioKeySessionInterface {
     fun `listEntries`(): List<FfiVaultEntry>
     
     /**
-     * Locks the vault and immediately zeroizes all in-memory secrets, entries, and passwords.
+     * Locks the vault and immediately zeroizes all in-memory secrets, entries, and key material,
+     * even if the internal mutex was previously poisoned.
      */
     fun `lock`()
     
@@ -2012,7 +2024,8 @@ public interface FolioKeySessionInterface {
     fun `toggleFavorite`(`uuid`: kotlin.String): kotlin.Boolean
     
     /**
-     * Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty.
+     * Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty
+     * and preserving non-standard OTP payloads verbatim.
      */
     fun `updateEntry`(`uuid`: kotlin.String, `input`: FfiEntryInput): FfiVaultEntry
     
@@ -2138,7 +2151,9 @@ open class FolioKeySession: Disposable, AutoCloseable, FolioKeySessionInterface
 
     
     /**
-     * Changes the vault master password and atomically re-encrypts `vault.aegis.json` and `sync_meta.enc`.
+     * Changes the vault master password and atomically re-encrypts `vault.aegis.json` and
+     * `sync_meta.enc` with rollback safety, committing in-memory credentials before rotating
+     * managed backups.
      */
     @Throws(FfiException::class)override fun `changePassword`(`currentPassword`: kotlin.String, `newPassword`: kotlin.String)
         = 
@@ -2359,7 +2374,8 @@ open class FolioKeySession: Disposable, AutoCloseable, FolioKeySessionInterface
 
     
     /**
-     * Locks the vault and immediately zeroizes all in-memory secrets, entries, and passwords.
+     * Locks the vault and immediately zeroizes all in-memory secrets, entries, and key material,
+     * even if the internal mutex was previously poisoned.
      */override fun `lock`()
         = 
     callWithPointer {
@@ -2451,7 +2467,8 @@ open class FolioKeySession: Disposable, AutoCloseable, FolioKeySessionInterface
 
     
     /**
-     * Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty.
+     * Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty
+     * and preserving non-standard OTP payloads verbatim.
      */
     @Throws(FfiException::class)override fun `updateEntry`(`uuid`: kotlin.String, `input`: FfiEntryInput): FfiVaultEntry {
             return FfiConverterTypeFfiVaultEntry.lift(
@@ -2485,12 +2502,28 @@ open class FolioKeySession: Disposable, AutoCloseable, FolioKeySessionInterface
 
         
     /**
-     * Decrypts and opens an existing vault in `data_dir`.
+     * Decrypts and opens an existing encrypted vault in `data_dir`.
      */
     @Throws(FfiException::class) fun `openVault`(`dataDir`: kotlin.String, `password`: kotlin.String, `deviceId`: kotlin.String): FolioKeySession {
             return FfiConverterTypeFolioKeySession.lift(
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_foliokey_ffi_fn_constructor_foliokeysession_open_vault(
+        FfiConverterString.lower(`dataDir`),FfiConverterString.lower(`password`),FfiConverterString.lower(`deviceId`),_status)
+}
+    )
+    }
+    
+
+        
+    /**
+     * Opens an encrypted vault after verifying the master password, archives a corrupted
+     * `sync_meta.enc` to `sync_meta.enc.corrupt.<unix_ms>`, and rebuilds a fresh `FKSM\x02`
+     * sidecar. If the password is wrong, no file on disk is touched.
+     */
+    @Throws(FfiException::class) fun `openVaultRebuildSyncMeta`(`dataDir`: kotlin.String, `password`: kotlin.String, `deviceId`: kotlin.String): FolioKeySession {
+            return FfiConverterTypeFolioKeySession.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_foliokey_ffi_fn_constructor_foliokeysession_open_vault_rebuild_sync_meta(
         FfiConverterString.lower(`dataDir`),FfiConverterString.lower(`password`),FfiConverterString.lower(`deviceId`),_status)
 }
     )
@@ -2536,6 +2569,9 @@ public object FfiConverterTypeFolioKeySession: FfiConverter<FolioKeySession, Poi
  * Input payload for creating or updating an entry.
  *
  * When updating an existing entry, setting `secret` to `None` or blank retains the existing secret.
+ * Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` because
+ * `uniffi::Record` 0.29 moves fields out by value in `FfiConverter::write`; internal handlers wrap
+ * inputs in [`zeroize::Zeroizing`].
  */
 data class FfiEntryInput (
     var `otpType`: FfiOtpType, 
@@ -2771,6 +2807,9 @@ public object FfiConverterTypeFfiImportSummary: FfiConverterRustBuffer<FfiImport
 
 /**
  * Per-entry OTP calculation result including current and next-period code for TOTP/Steam.
+ *
+ * Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+ * `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
  */
 data class FfiOtpSnapshot (
     var `uuid`: kotlin.String, 
@@ -2828,6 +2867,8 @@ public object FfiConverterTypeFfiOtpSnapshot: FfiConverterRustBuffer<FfiOtpSnaps
  * Result of completing pairing with a desktop host.
  *
  * Android should immediately persist `link_key` in Keystore-backed storage and wipe its buffer.
+ * Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+ * `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
  */
 data class FfiPairedPeerResult (
     var `peerDeviceId`: kotlin.String, 
@@ -2922,6 +2963,9 @@ public object FfiConverterTypeFfiPairingInfo: FfiConverterRustBuffer<FfiPairingI
 
 /**
  * Binary QR code module matrix (`1` = dark, `0` = light, row-major `width * width`).
+ *
+ * Implements [`Zeroize`] and redacted [`fmt::Debug`]. Intentionally omits `Drop` due to
+ * `uniffi::Record` 0.29 `FfiConverter::write` field-move codegen.
  */
 data class FfiQrMatrix (
     var `width`: kotlin.UInt, 
@@ -3173,6 +3217,14 @@ sealed class FfiException: kotlin.Exception() {
             get() = "detail=${ `detail` }"
     }
     
+    class SyncMetaCorrupted(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
     class PairingExpired(
         ) : FfiException() {
         override val message
@@ -3246,16 +3298,19 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             7 -> FfiException.CryptoException(
                 FfiConverterString.read(buf),
                 )
-            8 -> FfiException.PairingExpired()
-            9 -> FfiException.SyncAuthFailed()
-            10 -> FfiException.RemoteVaultLocked()
-            11 -> FfiException.NetworkException(
+            8 -> FfiException.SyncMetaCorrupted(
                 FfiConverterString.read(buf),
                 )
-            12 -> FfiException.ProtocolException(
+            9 -> FfiException.PairingExpired()
+            10 -> FfiException.SyncAuthFailed()
+            11 -> FfiException.RemoteVaultLocked()
+            12 -> FfiException.NetworkException(
                 FfiConverterString.read(buf),
                 )
-            13 -> FfiException.InternalException(
+            13 -> FfiException.ProtocolException(
+                FfiConverterString.read(buf),
+                )
+            14 -> FfiException.InternalException(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -3292,6 +3347,11 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 + FfiConverterString.allocationSize(value.`detail`)
             )
             is FfiException.CryptoException -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.SyncMetaCorrupted -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
@@ -3360,30 +3420,35 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiException.PairingExpired -> {
+            is FfiException.SyncMetaCorrupted -> {
                 buf.putInt(8)
-                Unit
-            }
-            is FfiException.SyncAuthFailed -> {
-                buf.putInt(9)
-                Unit
-            }
-            is FfiException.RemoteVaultLocked -> {
-                buf.putInt(10)
-                Unit
-            }
-            is FfiException.NetworkException -> {
-                buf.putInt(11)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiException.ProtocolException -> {
+            is FfiException.PairingExpired -> {
+                buf.putInt(9)
+                Unit
+            }
+            is FfiException.SyncAuthFailed -> {
+                buf.putInt(10)
+                Unit
+            }
+            is FfiException.RemoteVaultLocked -> {
+                buf.putInt(11)
+                Unit
+            }
+            is FfiException.NetworkException -> {
                 buf.putInt(12)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiException.InternalException -> {
+            is FfiException.ProtocolException -> {
                 buf.putInt(13)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.InternalException -> {
+                buf.putInt(14)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
@@ -3396,13 +3461,17 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 /**
  * Supported OTP token types exposed over UniFFI.
+ *
+ * Non-standard imported OTP types (e.g. `yandex`, `motp`) are surfaced as [`FfiOtpType::Other`]
+ * so metadata edits preserve their underlying `entry_type` and `info` payload verbatim.
  */
 
 enum class FfiOtpType {
     
     TOTP,
     HOTP,
-    STEAM;
+    STEAM,
+    OTHER;
     companion object
 }
 
@@ -3429,7 +3498,7 @@ public object FfiConverterTypeFfiOtpType: FfiConverterRustBuffer<FfiOtpType> {
 
 
 /**
- * Event received over a Route A persistent signaling channel.
+ * Event received over a persistent reverse LAN signaling channel.
  */
 sealed class FfiSignalEvent {
     

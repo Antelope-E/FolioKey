@@ -1,4 +1,4 @@
-import { memo, useMemo, useSyncExternalStore } from "react";
+import { memo, useCallback, useMemo, useSyncExternalStore } from "react";
 import type { NextOtpMode } from "../types";
 import { formatOtpCode } from "../utils/otpFormat";
 import {
@@ -22,7 +22,16 @@ const RING_RADIUS = 8;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 const noopSubscribe = () => () => {};
-const getStaticSecondSnapshot = () => Math.floor(Date.now() / 1000);
+
+function zoneForRemaining(remaining: number): 0 | 1 | 2 {
+  if (remaining <= 5) {
+    return 2;
+  }
+  if (remaining <= 10) {
+    return 1;
+  }
+  return 0;
+}
 
 function useCountdownCycle(
   period: number,
@@ -32,17 +41,19 @@ function useCountdownCycle(
   const safePeriod = Math.max(1, period);
   const nowSec = useSyncExternalStore(
     staticMode ? noopSubscribe : subscribeSecondClock,
-    staticMode ? getStaticSecondSnapshot : getSecondClockSnapshot
+    getSecondClockSnapshot
   );
 
   const cycleIdx = Math.floor(nowSec / safePeriod);
   const remaining = Math.max(1, safePeriod - (nowSec % safePeriod));
 
-  // Freeze initial elapsed offset per cycle/epoch so CSS `animationDelay` stays immutable at 1Hz ticks.
   const anchorElapsedMs = useMemo(() => {
+    if (staticMode) {
+      return 0;
+    }
     const periodMs = safePeriod * 1000;
     return Date.now() % periodMs;
-  }, [safePeriod, cycleIdx, syncEpoch]);
+  }, [safePeriod, cycleIdx, syncEpoch, staticMode]);
 
   const isDanger = remaining <= 5;
   const isWarn = !isDanger && remaining <= 10;
@@ -65,9 +76,9 @@ function useCountdownCycle(
 
 /**
  * Isolated GPU-composited countdown ring + optional next-cycle pill.
- * Consumes the shared singleton 1Hz clock via `useSyncExternalStore` and freezes
- * `anchorElapsedMs` per `(period, cycleIdx, syncEpoch)` so running CSS animations
- * never accelerate by double-shifting `animationDelay`.
+ * Consumes the shared singleton 1Hz clock via `useSyncExternalStore`, freezes
+ * `anchorElapsedMs` per `(period, cycleIdx, syncEpoch)`, and pauses when `staticMode`
+ * is active (drag overlay or off-screen card in large vaults).
  */
 export const CountdownIndicator = memo(function CountdownIndicator({
   period,
@@ -214,7 +225,8 @@ interface CountdownBottomBarProps {
 
 /**
  * Full-width GPU-composited bottom progress bar mounted directly on the outer
- * card shell so vertical flex alignment and press-scale transforms never detach it.
+ * card shell. Subscribes only to `${cycleIdx}:${zone}` snapshots so seconds 30->11
+ * trigger zero wasted React re-renders.
  */
 export const CountdownBottomBar = memo(function CountdownBottomBar({
   period,
@@ -222,20 +234,50 @@ export const CountdownBottomBar = memo(function CountdownBottomBar({
   compact,
   staticMode = false,
 }: CountdownBottomBarProps) {
-  const {
-    safePeriod,
-    anchorElapsedMs,
-    isDanger,
-    isWarn,
-    animKey,
-    staticFractionRemaining,
-  } = useCountdownCycle(period, syncEpoch, staticMode);
+  const safePeriod = Math.max(1, period);
+
+  const getZoneSnapshot = useCallback(() => {
+    const nowSec = getSecondClockSnapshot();
+    const cycleIdx = Math.floor(nowSec / safePeriod);
+    const remaining = Math.max(1, safePeriod - (nowSec % safePeriod));
+    return `${cycleIdx}:${zoneForRemaining(remaining)}`;
+  }, [safePeriod]);
+
+  const cycleZone = useSyncExternalStore(
+    staticMode ? noopSubscribe : subscribeSecondClock,
+    getZoneSnapshot
+  );
+
+  const [cycleStr, zoneStr] = cycleZone.split(":");
+  const cycleIdx = Number(cycleStr) || 0;
+  const zone = Number(zoneStr) || 0;
+  const isDanger = zone === 2;
+  const isWarn = zone === 1;
+
+  const anchorElapsedMs = useMemo(() => {
+    if (staticMode) {
+      return 0;
+    }
+    const periodMs = safePeriod * 1000;
+    return Date.now() % periodMs;
+  }, [safePeriod, cycleIdx, syncEpoch, staticMode]);
+
+  const staticFractionRemaining = useMemo(() => {
+    if (!staticMode) {
+      return 1;
+    }
+    const nowSec = getSecondClockSnapshot();
+    const remaining = Math.max(1, safePeriod - (nowSec % safePeriod));
+    return Math.max(0, Math.min(1, remaining / safePeriod));
+  }, [staticMode, safePeriod, cycleIdx, syncEpoch]);
 
   const barColor = isDanger
     ? "bg-danger"
     : isWarn
     ? "bg-warn"
     : "bg-accent/85";
+
+  const animKey = `${safePeriod}-${cycleIdx}-${syncEpoch}`;
 
   return (
     <div

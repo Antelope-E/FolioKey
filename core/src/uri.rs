@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{CoreError, Result};
 use crate::model::{OtpInfo, OtpSecret, VaultEntry};
 use crate::otp::{decode_base32_secret, OtpAlgorithm, DEFAULT_TOTP_PERIOD, STEAM_DIGITS};
+
+/// Maximum byte length permitted when parsing an `otpauth://` URI.
+pub const MAX_OTPAUTH_URI_LEN: usize = 8_192;
 
 fn canonical_algo_name(algo: OtpAlgorithm) -> &'static str {
     match algo {
@@ -31,27 +33,36 @@ fn clean_base32_for_storage(raw_secret: &str) -> Result<Zeroizing<String>> {
     Ok(cleaned)
 }
 
-fn percent_decode_utf8(input: &str) -> Result<String> {
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8_inner(input: &str, plus_as_space: bool) -> Result<Zeroizing<String>> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'%' {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
                 return Err(CoreError::InvalidOtpAuthUri(
-                    "incomplete percent-encoding in URI path".to_owned(),
+                    "incomplete percent-encoding in URI component".to_owned(),
                 ));
             }
-            let hex_pair = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
-                CoreError::InvalidOtpAuthUri("invalid percent-encoding bytes".to_owned())
-            })?;
-            let byte = u8::from_str_radix(hex_pair, 16).map_err(|_| {
-                CoreError::InvalidOtpAuthUri(format!(
-                    "invalid hex digits in percent-encoding: %{hex_pair}"
-                ))
-            })?;
-            out.push(byte);
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) else {
+                return Err(CoreError::InvalidOtpAuthUri(
+                    "invalid hex digits in percent-encoding".to_owned(),
+                ));
+            };
+            out.push((hi << 4) | lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -59,8 +70,23 @@ fn percent_decode_utf8(input: &str) -> Result<String> {
         }
     }
 
-    String::from_utf8(out)
-        .map_err(|e| CoreError::InvalidOtpAuthUri(format!("label is not valid UTF-8: {e}")))
+    let raw_bytes = std::mem::take(&mut *out);
+    String::from_utf8(raw_bytes)
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            CoreError::InvalidOtpAuthUri("URI component is not valid UTF-8".to_owned())
+        })
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String> {
+    let decoded = percent_decode_utf8_inner(input, false)?;
+    Ok(decoded.as_str().to_owned())
+}
+
+fn percent_decode_query_utf8(input: &str) -> Result<Zeroizing<String>> {
+    percent_decode_utf8_inner(input, true)
 }
 
 fn percent_encode_component(input: &str) -> String {
@@ -81,62 +107,98 @@ fn percent_encode_component(input: &str) -> String {
 /// Parses an `otpauth://` URI into a validated [`VaultEntry`] with a newly generated v4 UUID.
 ///
 /// Supports `totp`, `hotp`, and Steam (`otpauth://steam/...` or `otpauth://totp/...?encoder=steam`).
+/// Uses zero-copy slice parsing so raw query secrets are never copied into auxiliary URL buffers.
 pub fn parse_otpauth_uri(uri: &str) -> Result<VaultEntry> {
-    let parsed = Url::parse(uri.trim())
-        .map_err(|e| CoreError::InvalidOtpAuthUri(format!("malformed URI: {e}")))?;
-
-    if !parsed.scheme().eq_ignore_ascii_case("otpauth") {
-        return Err(CoreError::InvalidOtpAuthUri(format!(
-            "unsupported URI scheme '{}', expected 'otpauth'",
-            parsed.scheme()
-        )));
+    if uri.len() > MAX_OTPAUTH_URI_LEN {
+        return Err(CoreError::InvalidOtpAuthUri(
+            "otpauth URI exceeds maximum allowed length".to_owned(),
+        ));
     }
 
-    let raw_type = parsed
-        .host_str()
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| CoreError::InvalidOtpAuthUri("missing OTP type host".to_owned()))?;
+    let trimmed = uri.trim();
+    let without_fragment = match trimmed.split_once('#') {
+        Some((before, _)) => before,
+        None => trimmed,
+    };
+    let (scheme, rest) = without_fragment.split_once("://").ok_or_else(|| {
+        CoreError::InvalidOtpAuthUri("malformed URI, missing '://'".to_owned())
+    })?;
+
+    if !scheme.eq_ignore_ascii_case("otpauth") {
+        return Err(CoreError::InvalidOtpAuthUri(
+            "unsupported URI scheme, expected 'otpauth'".to_owned(),
+        ));
+    }
+
+    let (before_query, query_opt) = match rest.split_once('?') {
+        Some((path_part, query_part)) => (path_part, Some(query_part)),
+        None => (rest, None),
+    };
+    let (raw_host, raw_label) = match before_query.split_once('/') {
+        Some((host, label)) => (host, label),
+        None => (before_query, ""),
+    };
+
+    let raw_type = raw_host.trim().to_ascii_lowercase();
+    if raw_type.is_empty() {
+        return Err(CoreError::InvalidOtpAuthUri("missing OTP type host".to_owned()));
+    }
 
     if !matches!(raw_type.as_str(), "totp" | "hotp" | "steam") {
-        return Err(CoreError::UnsupportedOtpType(raw_type));
+        return Err(CoreError::UnsupportedOtpType(
+            "unsupported otpauth type".to_owned(),
+        ));
     }
 
     let mut raw_secret: Option<Zeroizing<String>> = None;
     let mut query_issuer: Option<String> = None;
     let mut raw_algorithm: Option<String> = None;
-    let mut raw_digits: Option<String> = None;
-    let mut raw_period: Option<String> = None;
-    let mut raw_counter: Option<String> = None;
+    let mut raw_digits: Option<Zeroizing<String>> = None;
+    let mut raw_period: Option<Zeroizing<String>> = None;
+    let mut raw_counter: Option<Zeroizing<String>> = None;
     let mut encoder: Option<String> = None;
 
-    for (key, value) in parsed.query_pairs() {
-        match key.to_ascii_lowercase().as_str() {
-            "secret" => {
-                raw_secret = Some(Zeroizing::new(value.into_owned()));
+    if let Some(query_str) = query_opt {
+        for pair in query_str.split('&') {
+            if pair.is_empty() {
+                continue;
             }
-            "issuer" => {
-                let trimmed = value.trim().to_owned();
-                if !trimmed.is_empty() {
-                    query_issuer = Some(trimmed);
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let decoded_key = percent_decode_query_utf8(raw_k)?;
+            let key_lower = decoded_key.to_ascii_lowercase();
+            match key_lower.as_str() {
+                "secret" => {
+                    raw_secret = Some(percent_decode_query_utf8(raw_v)?);
                 }
+                "issuer" => {
+                    let decoded_val = percent_decode_query_utf8(raw_v)?;
+                    let trimmed_val = decoded_val.trim();
+                    if !trimmed_val.is_empty() {
+                        query_issuer = Some(trimmed_val.to_owned());
+                    }
+                }
+                "algorithm" => {
+                    let decoded_val = percent_decode_query_utf8(raw_v)?;
+                    raw_algorithm = Some(decoded_val.as_str().to_owned());
+                }
+                "digits" => {
+                    raw_digits = Some(percent_decode_query_utf8(raw_v)?);
+                }
+                "period" => {
+                    raw_period = Some(percent_decode_query_utf8(raw_v)?);
+                }
+                "counter" => {
+                    raw_counter = Some(percent_decode_query_utf8(raw_v)?);
+                }
+                "encoder" => {
+                    let decoded_val = percent_decode_query_utf8(raw_v)?;
+                    encoder = Some(decoded_val.trim().to_ascii_lowercase());
+                }
+                _ => {}
             }
-            "algorithm" => {
-                raw_algorithm = Some(value.into_owned());
-            }
-            "digits" => {
-                raw_digits = Some(value.into_owned());
-            }
-            "period" => {
-                raw_period = Some(value.into_owned());
-            }
-            "counter" => {
-                raw_counter = Some(value.into_owned());
-            }
-            "encoder" => {
-                encoder = Some(value.trim().to_ascii_lowercase());
-            }
-            _ => {}
         }
     }
 
@@ -166,7 +228,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<VaultEntry> {
     let digits = match raw_digits {
         Some(ref d) if !d.trim().is_empty() => {
             let parsed_digits = d.trim().parse::<u32>().map_err(|_| {
-                CoreError::InvalidOtpParameters(format!("invalid digits parameter: {d}"))
+                CoreError::InvalidOtpParameters("invalid digits parameter".to_owned())
             })?;
             if !(1..=10).contains(&parsed_digits) {
                 return Err(CoreError::InvalidOtpParameters(format!(
@@ -192,7 +254,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<VaultEntry> {
     let (period, counter) = if entry_type == "hotp" {
         let parsed_counter = match raw_counter {
             Some(ref c) if !c.trim().is_empty() => c.trim().parse::<u64>().map_err(|_| {
-                CoreError::InvalidOtpAuthUri(format!("invalid counter parameter: {c}"))
+                CoreError::InvalidOtpAuthUri("invalid counter parameter".to_owned())
             })?,
             _ => 0,
         };
@@ -200,7 +262,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<VaultEntry> {
     } else {
         let parsed_period = match raw_period {
             Some(ref p) if !p.trim().is_empty() => p.trim().parse::<u64>().map_err(|_| {
-                CoreError::InvalidOtpParameters(format!("invalid period parameter: {p}"))
+                CoreError::InvalidOtpParameters("invalid period parameter".to_owned())
             })?,
             _ => DEFAULT_TOTP_PERIOD,
         };
@@ -212,7 +274,6 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<VaultEntry> {
         (Some(parsed_period), None)
     };
 
-    let raw_label = parsed.path().strip_prefix('/').unwrap_or(parsed.path());
     let (label_issuer, account_name) = match raw_label.split_once(':') {
         Some((raw_iss, raw_acc)) => (
             percent_decode_utf8(raw_iss)?.trim().to_owned(),

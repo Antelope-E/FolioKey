@@ -1,19 +1,21 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use foliokey_core::MasterKey;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{AppError, AppResult};
-use crate::storage::atomic_write;
+use crate::storage::{atomic_write, read_file_bounded};
 
 const QUICK_UNLOCK_FILE: &str = "quick_unlock.dpapi";
 const LOCAL_META_KEY_FILE: &str = "local_meta.dpapi";
+const MAX_DPAPI_FILE_BYTES: u64 = 64 * 1024;
 
 #[cfg(windows)]
-const DPAPI_ENTROPY: &[u8] = b"FolioKey.Windows.DPAPI.v1";
+const DPAPI_LEGACY_ENTROPY: &[u8] = b"FolioKey.Windows.DPAPI.v1";
+#[cfg(windows)]
+const DPAPI_QUICK_UNLOCK_ENTROPY: &[u8] = b"FolioKey.Windows.DPAPI.QuickUnlock.v2";
 
 fn quick_unlock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(QUICK_UNLOCK_FILE)
@@ -28,13 +30,14 @@ mod win_dpapi {
     use core::ffi::c_void;
     use std::ptr;
 
+    use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
     use zeroize::{Zeroize, Zeroizing};
 
-    use super::DPAPI_ENTROPY;
+    use super::{DPAPI_LEGACY_ENTROPY, DPAPI_QUICK_UNLOCK_ENTROPY};
     use crate::error::{AppError, AppResult};
 
     struct LocalFreeGuard {
@@ -81,18 +84,20 @@ mod win_dpapi {
             });
         }
         let len = u32::try_from(bytes.len())
-            .map_err(|_| AppError::Dpapi("DPAPI buffer exceeds 4 GiB limit".to_owned()))?;
+            .map_err(|_| AppError::Dpapi("系统凭据数据超出长度限制".to_owned()))?;
         Ok(CRYPT_INTEGER_BLOB {
             cbData: len,
             pbData: bytes.as_ptr() as *mut u8,
         })
     }
 
-    pub fn protect_bytes_with_entropy(plaintext: &[u8], entropy: &[u8]) -> AppResult<Vec<u8>> {
+    pub fn protect_bytes_with_entropy_and_descr(
+        plaintext: &[u8],
+        entropy: &[u8],
+        description: PCWSTR,
+    ) -> AppResult<Vec<u8>> {
         if plaintext.is_empty() {
-            return Err(AppError::Dpapi(
-                "DPAPI plaintext must not be empty".to_owned(),
-            ));
+            return Err(AppError::Dpapi("系统凭据内容不能为空".to_owned()));
         }
 
         let in_blob = make_blob(plaintext)?;
@@ -104,11 +109,11 @@ mod win_dpapi {
         };
         let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-        // Safety: all pointers refer to valid slices for the duration of this synchronous call.
+        // Safety: all pointers refer to valid slices/static literals for the call duration.
         let ok = unsafe {
             CryptProtectData(
                 &in_blob,
-                None,
+                description,
                 entropy_opt,
                 None,
                 None,
@@ -117,15 +122,17 @@ mod win_dpapi {
             )
         };
         if let Err(err) = ok {
-            return Err(AppError::Dpapi(format!("CryptProtectData failed: {err}")));
+            eprintln!(
+                "FolioKey DPAPI protect error: {}",
+                crate::sanitize_crash_text(&err.to_string())
+            );
+            return Err(AppError::Dpapi("系统凭据加密失败".to_owned()));
         }
 
         let len = out_blob.cbData as usize;
         let _guard = LocalFreeGuard::new(out_blob.pbData as *mut c_void, len, false);
         if out_blob.pbData.is_null() || len == 0 {
-            return Err(AppError::Dpapi(
-                "CryptProtectData returned empty output".to_owned(),
-            ));
+            return Err(AppError::Dpapi("系统凭据加密返回空数据".to_owned()));
         }
 
         // Safety: `out_blob.pbData` is valid for `len` bytes until `_guard` drops.
@@ -133,12 +140,16 @@ mod win_dpapi {
         Ok(cipher.to_vec())
     }
 
+    pub fn protect_bytes_with_entropy(plaintext: &[u8], entropy: &[u8]) -> AppResult<Vec<u8>> {
+        protect_bytes_with_entropy_and_descr(plaintext, entropy, PCWSTR::null())
+    }
+
     pub fn unprotect_bytes_with_entropy(
         ciphertext: &[u8],
         entropy: &[u8],
     ) -> AppResult<Zeroizing<Vec<u8>>> {
         if ciphertext.is_empty() {
-            return Err(AppError::Dpapi("DPAPI ciphertext is empty".to_owned()));
+            return Err(AppError::Dpapi("系统凭据数据为空或已损坏".to_owned()));
         }
         let in_blob = make_blob(ciphertext)?;
         let entropy_blob = make_blob(entropy)?;
@@ -162,15 +173,17 @@ mod win_dpapi {
             )
         };
         if let Err(err) = ok {
-            return Err(AppError::Dpapi(format!("CryptUnprotectData failed: {err}")));
+            eprintln!(
+                "FolioKey DPAPI unprotect error: {}",
+                crate::sanitize_crash_text(&err.to_string())
+            );
+            return Err(AppError::Dpapi("系统凭据解密失败".to_owned()));
         }
 
         let len = out_blob.cbData as usize;
         let _guard = LocalFreeGuard::new(out_blob.pbData as *mut c_void, len, true);
-        if out_blob.pbData.is_null() {
-            return Err(AppError::Dpapi(
-                "CryptUnprotectData returned null buffer".to_owned(),
-            ));
+        if out_blob.pbData.is_null() || len == 0 {
+            return Err(AppError::Dpapi("系统凭据解密返回空数据".to_owned()));
         }
 
         // Safety: `out_blob.pbData` is valid for `len` bytes until `_guard` drops and zeroizes it.
@@ -178,12 +191,31 @@ mod win_dpapi {
         Ok(Zeroizing::new(plain_slice.to_vec()))
     }
 
+    pub fn protect_quick_unlock_bytes(plaintext: &[u8]) -> AppResult<Vec<u8>> {
+        protect_bytes_with_entropy_and_descr(
+            plaintext,
+            DPAPI_QUICK_UNLOCK_ENTROPY,
+            w!("FolioKey Quick Unlock"),
+        )
+    }
+
+    pub fn unprotect_quick_unlock_bytes(
+        ciphertext: &[u8],
+    ) -> AppResult<(Zeroizing<Vec<u8>>, bool)> {
+        if let Ok(plain) = unprotect_bytes_with_entropy(ciphertext, DPAPI_QUICK_UNLOCK_ENTROPY) {
+            return Ok((plain, false));
+        }
+        let legacy_plain = unprotect_bytes_with_entropy(ciphertext, DPAPI_LEGACY_ENTROPY)?;
+        Ok((legacy_plain, true))
+    }
+
+    #[cfg(test)]
     pub fn protect_bytes(plaintext: &[u8]) -> AppResult<Vec<u8>> {
-        protect_bytes_with_entropy(plaintext, DPAPI_ENTROPY)
+        protect_bytes_with_entropy(plaintext, DPAPI_LEGACY_ENTROPY)
     }
 
     pub fn unprotect_bytes(ciphertext: &[u8]) -> AppResult<Zeroizing<Vec<u8>>> {
-        unprotect_bytes_with_entropy(ciphertext, DPAPI_ENTROPY)
+        unprotect_bytes_with_entropy(ciphertext, DPAPI_LEGACY_ENTROPY)
     }
 }
 
@@ -195,12 +227,10 @@ mod win_dpapi {
 
     pub fn protect_bytes_with_entropy(plaintext: &[u8], _entropy: &[u8]) -> AppResult<Vec<u8>> {
         if plaintext.is_empty() {
-            return Err(AppError::Dpapi(
-                "DPAPI plaintext must not be empty".to_owned(),
-            ));
+            return Err(AppError::Dpapi("系统凭据内容不能为空".to_owned()));
         }
         Err(AppError::Dpapi(
-            "Windows DPAPI is only supported on Windows".to_owned(),
+            "仅 Windows 平台支持系统凭据快捷解锁".to_owned(),
         ))
     }
 
@@ -209,8 +239,19 @@ mod win_dpapi {
         _entropy: &[u8],
     ) -> AppResult<Zeroizing<Vec<u8>>> {
         Err(AppError::Dpapi(
-            "Windows DPAPI is only supported on Windows".to_owned(),
+            "仅 Windows 平台支持系统凭据快捷解锁".to_owned(),
         ))
+    }
+
+    pub fn protect_quick_unlock_bytes(plaintext: &[u8]) -> AppResult<Vec<u8>> {
+        protect_bytes_with_entropy(plaintext, &[])
+    }
+
+    pub fn unprotect_quick_unlock_bytes(
+        ciphertext: &[u8],
+    ) -> AppResult<(Zeroizing<Vec<u8>>, bool)> {
+        let plain = unprotect_bytes_with_entropy(ciphertext, &[])?;
+        Ok((plain, false))
     }
 
     pub fn protect_bytes(plaintext: &[u8]) -> AppResult<Vec<u8>> {
@@ -235,14 +276,21 @@ pub fn unprotect_bytes_with_entropy(
     win_dpapi::unprotect_bytes_with_entropy(ciphertext, entropy)
 }
 
-/// Protects raw bytes using Windows DPAPI bound to the current Windows user and fixed app entropy.
+/// Protects raw bytes using Windows DPAPI with legacy v1 entropy (kept for tests & legacy compatibility).
+#[cfg(test)]
 pub fn protect_bytes(plaintext: &[u8]) -> AppResult<Vec<u8>> {
     win_dpapi::protect_bytes(plaintext)
 }
 
-/// Unprotects DPAPI ciphertext into a zeroizing plaintext buffer.
+/// Unprotects DPAPI ciphertext protected with legacy v1 entropy.
+#[cfg(test)]
 pub fn unprotect_bytes(ciphertext: &[u8]) -> AppResult<Zeroizing<Vec<u8>>> {
     win_dpapi::unprotect_bytes(ciphertext)
+}
+
+/// Protects the quick-unlock password with domain-separated v2 entropy and a DPAPI description label.
+pub fn protect_quick_unlock_password(password: &str) -> AppResult<Vec<u8>> {
+    win_dpapi::protect_quick_unlock_bytes(password.as_bytes())
 }
 
 /// Writes pre-encrypted DPAPI quick-unlock ciphertext atomically to `quick_unlock.dpapi`.
@@ -250,32 +298,35 @@ pub fn write_quick_unlock_bytes(data_dir: &Path, encrypted: &[u8]) -> AppResult<
     atomic_write(&quick_unlock_path(data_dir), encrypted)
 }
 
-/// Saves the vault password encrypted via Windows DPAPI to `quick_unlock.dpapi`.
+/// Saves the vault password encrypted via Windows DPAPI v2 entropy to `quick_unlock.dpapi`.
 pub fn save_quick_unlock_password(data_dir: &Path, password: &str) -> AppResult<()> {
-    let encrypted = protect_bytes(password.as_bytes())?;
+    let encrypted = protect_quick_unlock_password(password)?;
     write_quick_unlock_bytes(data_dir, &encrypted)
 }
 
-/// Reads and decrypts the DPAPI quick-unlock password from `quick_unlock.dpapi`.
-pub fn load_quick_unlock_password(data_dir: &Path) -> AppResult<Zeroizing<String>> {
+/// Reads and decrypts the DPAPI quick-unlock password from `quick_unlock.dpapi` with a bounded
+/// size guard. Returns `(secret, needs_v2_upgrade)` so callers only persist the upgraded v2 blob
+/// inside `io_mutex` AFTER the vault actually unlocks.
+pub fn load_quick_unlock_password(data_dir: &Path) -> AppResult<(Zeroizing<String>, bool)> {
     let path = quick_unlock_path(data_dir);
-    let ciphertext = fs::read(&path)?;
-    let mut plain_bytes = unprotect_bytes(&ciphertext)?;
+    let ciphertext = read_file_bounded(&path, MAX_DPAPI_FILE_BYTES)?;
+    let (mut plain_bytes, needs_upgrade) = win_dpapi::unprotect_quick_unlock_bytes(&ciphertext)?;
     let text = String::from_utf8(std::mem::take(&mut *plain_bytes)).map_err(|err| {
         let mut invalid_bytes = err.into_bytes();
         invalid_bytes.zeroize();
-        AppError::Dpapi("DPAPI decrypted quick-unlock secret is not valid UTF-8".to_owned())
+        AppError::Dpapi("系统凭据编码格式无效".to_owned())
     })?;
-    Ok(Zeroizing::new(text))
+    Ok((Zeroizing::new(text), needs_upgrade))
 }
 
 /// Removes `quick_unlock.dpapi` if present.
 pub fn clear_quick_unlock_password(data_dir: &Path) -> AppResult<()> {
     let path = quick_unlock_path(data_dir);
-    if path.exists() {
-        fs::remove_file(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }
 
 /// Checks whether a DPAPI quick-unlock blob exists on disk.
@@ -283,14 +334,20 @@ pub fn has_quick_unlock_password(data_dir: &Path) -> bool {
     quick_unlock_path(data_dir).is_file()
 }
 
-fn try_load_existing_meta_key(path: &Path) -> AppResult<MasterKey> {
-    let ciphertext = fs::read(path)?;
-    let plain = unprotect_bytes(&ciphertext)?;
+/// Returns whether a legacy `local_meta.dpapi` key file is present on disk.
+pub fn has_legacy_local_meta_key(data_dir: &Path) -> bool {
+    local_meta_key_path(data_dir).exists()
+}
+
+/// Reads and decrypts a legacy `local_meta.dpapi` key for one-time `sync_meta.enc` migration to `FKSM\x02`.
+///
+/// Propagates transient filesystem errors directly and never overwrites or removes the file.
+pub fn load_legacy_local_meta_key(data_dir: &Path) -> AppResult<MasterKey> {
+    let path = local_meta_key_path(data_dir);
+    let ciphertext = read_file_bounded(&path, MAX_DPAPI_FILE_BYTES)?;
+    let plain = win_dpapi::unprotect_bytes(&ciphertext)?;
     if plain.len() != 32 {
-        return Err(AppError::Dpapi(format!(
-            "local_meta.dpapi key length mismatch: expected 32 bytes, got {}",
-            plain.len()
-        )));
+        return Err(AppError::Dpapi("旧版元数据密钥长度无效".to_owned()));
     }
     let mut raw = [0u8; 32];
     raw.copy_from_slice(&plain);
@@ -299,47 +356,40 @@ fn try_load_existing_meta_key(path: &Path) -> AppResult<MasterKey> {
     Ok(key)
 }
 
-fn backup_corrupt_meta_key(path: &Path) {
-    let corrupt_path = path.with_extension("dpapi.corrupt");
-    if corrupt_path.exists() {
-        let _ = fs::remove_file(&corrupt_path);
-    }
-    if let Err(err) = fs::rename(path, &corrupt_path) {
-        eprintln!(
-            "FolioKey warning: failed to move corrupt local_meta.dpapi to {}: {err}",
-            corrupt_path.display()
-        );
-        let _ = fs::remove_file(path);
+/// Removes a migrated legacy `local_meta.dpapi` file if present, ignoring `NotFound`.
+pub fn remove_legacy_local_meta_key_if_present(data_dir: &Path) {
+    let path = local_meta_key_path(data_dir);
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!(
+                "FolioKey warning: failed to remove migrated local_meta.dpapi: {}",
+                crate::sanitize_crash_text(&err.to_string())
+            );
+        }
     }
 }
 
-/// Loads or lazily generates a 32-byte random [`MasterKey`] protected by DPAPI (`local_meta.dpapi`).
-///
-/// If an existing `local_meta.dpapi` is unreadable, fails DPAPI decryption, or does not yield
-/// exactly 32 bytes, it is moved to `local_meta.dpapi.corrupt` and rotated automatically so
-/// metadata key corruption never locks out the main vault.
-pub fn load_or_create_local_meta_key(data_dir: &Path) -> AppResult<MasterKey> {
-    let path = local_meta_key_path(data_dir);
-    if path.exists() {
-        match try_load_existing_meta_key(&path) {
-            Ok(key) => return Ok(key),
-            Err(err) => {
-                eprintln!(
-                    "FolioKey warning: local_meta.dpapi unreadable or corrupted ({err}); rotating key"
-                );
-                backup_corrupt_meta_key(&path);
-            }
-        }
-    }
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_write_legacy_local_meta_key(data_dir: &Path, key: &MasterKey) -> AppResult<()> {
+    let mut raw = *key.as_bytes();
+    let encrypted = win_dpapi::protect_bytes(&raw);
+    raw.zeroize();
+    atomic_write(&local_meta_key_path(data_dir), &encrypted?)
+}
 
+/// Helper exposed for tests that need a fresh CSPRNG 32-byte key.
+#[cfg(test)]
+pub(crate) fn random_master_key_for_test() -> MasterKey {
+    use rand::rngs::OsRng;
+    use rand::RngCore;
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
-    let encrypted = protect_bytes(&raw);
     let key = MasterKey::from_bytes(raw);
     raw.zeroize();
-    let encrypted = encrypted?;
-    atomic_write(&path, &encrypted)?;
-    Ok(key)
+    key
 }
 
 #[cfg(all(test, windows))]
@@ -357,36 +407,73 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_rejects_empty_plaintext() {
-        let err = protect_bytes(&[]);
-        assert!(err.is_err());
+    fn dpapi_rejects_empty_plaintext_and_ciphertext() {
+        assert!(protect_bytes(&[]).is_err());
+        assert!(protect_quick_unlock_password("").is_err());
+        assert!(unprotect_bytes(&[]).is_err());
+        assert!(unprotect_bytes_with_entropy(&[], DPAPI_QUICK_UNLOCK_ENTROPY).is_err());
     }
 
     #[test]
-    fn local_meta_key_persists_and_reloads() -> AppResult<()> {
+    fn quick_unlock_v2_entropy_is_isolated_and_migrates_legacy_v1() -> AppResult<()> {
         let temp_dir =
-            std::env::temp_dir().join(format!("foliokey_dpapi_{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("foliokey_dpapi_v2_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir)?;
-        let first = load_or_create_local_meta_key(&temp_dir)?;
-        let second = load_or_create_local_meta_key(&temp_dir)?;
-        assert_eq!(first.as_bytes(), second.as_bytes());
+
+        let secret = "StrongPass!42";
+        save_quick_unlock_password(&temp_dir, secret)?;
+        let v2_cipher = fs::read(quick_unlock_path(&temp_dir))?;
+        assert!(unprotect_bytes(&v2_cipher).is_err());
+        assert!(unprotect_bytes_with_entropy(&v2_cipher, b"FolioKey.SyncPeers.v1").is_err());
+        let (loaded_v2, needs_upgrade_v2) = load_quick_unlock_password(&temp_dir)?;
+        assert_eq!(loaded_v2.as_str(), secret);
+        assert!(!needs_upgrade_v2);
+
+        // Write legacy v1 blob and ensure caller receives `needs_upgrade = true` without premature overwrite.
+        let legacy_cipher = protect_bytes(secret.as_bytes())?;
+        write_quick_unlock_bytes(&temp_dir, &legacy_cipher)?;
+        assert!(unprotect_bytes_with_entropy(&legacy_cipher, DPAPI_QUICK_UNLOCK_ENTROPY).is_err());
+        let (loaded_legacy, needs_upgrade_legacy) = load_quick_unlock_password(&temp_dir)?;
+        assert_eq!(loaded_legacy.as_str(), secret);
+        assert!(needs_upgrade_legacy);
+        // Simulate caller persisting upgraded v2 blob after vault unlock succeeds.
+        save_quick_unlock_password(&temp_dir, &loaded_legacy)?;
+        let migrated_cipher = fs::read(quick_unlock_path(&temp_dir))?;
+        assert!(unprotect_bytes(&migrated_cipher).is_err());
+        assert!(
+            unprotect_bytes_with_entropy(&migrated_cipher, DPAPI_QUICK_UNLOCK_ENTROPY).is_ok()
+        );
+
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 
     #[test]
-    fn local_meta_key_rotates_on_corrupt_file() -> AppResult<()> {
+    fn load_legacy_local_meta_key_preserves_file_on_io_error() -> AppResult<()> {
         let temp_dir =
-            std::env::temp_dir().join(format!("foliokey_dpapi_corrupt_{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("foliokey_dpapi_io_{}", uuid::Uuid::new_v4()));
+        let dir_as_file = local_meta_key_path(&temp_dir);
+        fs::create_dir_all(&dir_as_file)?;
+
+        assert!(has_legacy_local_meta_key(&temp_dir));
+        assert!(load_legacy_local_meta_key(&temp_dir).is_err());
+        assert!(dir_as_file.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_local_meta_key_round_trip_and_cleanup() -> AppResult<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("foliokey_dpapi_legacy_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir)?;
-        let key_path = local_meta_key_path(&temp_dir);
-        fs::write(&key_path, b"corrupted-dpapi-bytes")?;
-
-        let rotated = load_or_create_local_meta_key(&temp_dir)?;
-        assert!(temp_dir.join("local_meta.dpapi.corrupt").is_file());
-
-        let reloaded = load_or_create_local_meta_key(&temp_dir)?;
-        assert_eq!(rotated.as_bytes(), reloaded.as_bytes());
+        let expected = random_master_key_for_test();
+        test_write_legacy_local_meta_key(&temp_dir, &expected)?;
+        let loaded = load_legacy_local_meta_key(&temp_dir)?;
+        assert_eq!(loaded.as_bytes(), expected.as_bytes());
+        remove_legacy_local_meta_key_if_present(&temp_dir);
+        assert!(!has_legacy_local_meta_key(&temp_dir));
 
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())

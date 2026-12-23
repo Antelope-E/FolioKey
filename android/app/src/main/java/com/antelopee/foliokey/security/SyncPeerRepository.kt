@@ -2,8 +2,12 @@ package com.antelopee.foliokey.security
 
 import android.util.Base64
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
 import java.util.Arrays
+
+class KeystoreTransientException(causeName: String) : IOException("Keystore transient failure: $causeName")
 
 data class TrustedPeerUiModel(
     val peerDeviceId: String,
@@ -164,7 +168,12 @@ class SyncPeerRepository(private val keystoreVault: KeystoreVault) {
     }
 
     private fun readRecordsOrHeal(): MutableList<StoredPeerRecord> {
-        val raw = keystoreVault.readSyncPeersBlob() ?: return mutableListOf()
+        val raw = when (val result = keystoreVault.readSyncPeersBlob()) {
+            KeystoreReadResult.Missing,
+            KeystoreReadResult.PermanentlyCorrupted -> return mutableListOf()
+            is KeystoreReadResult.TransientError -> throw KeystoreTransientException(result.causeName)
+            is KeystoreReadResult.Ok -> result.bytes
+        }
         return try {
             val jsonStr = String(raw, Charsets.UTF_8)
             val root = JSONObject(jsonStr)
@@ -206,7 +215,12 @@ class SyncPeerRepository(private val keystoreVault: KeystoreVault) {
                 }
             }
             out
-        } catch (_: Throwable) {
+        } catch (transient: KeystoreTransientException) {
+            throw transient
+        } catch (_: JSONException) {
+            keystoreVault.clearSyncPeersBlob()
+            mutableListOf()
+        } catch (_: IllegalArgumentException) {
             keystoreVault.clearSyncPeersBlob()
             mutableListOf()
         } finally {

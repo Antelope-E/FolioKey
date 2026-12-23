@@ -31,12 +31,12 @@ Thank you for contributing to FolioKey! Please review the licensing rules, archi
 
 ---
 
-## Security & Code Quality Redlines / 安全与质量红线
+## Security & Code Quality Standards / 安全与代码质量规范
 
 1. **Zero Panics in `core/` and `ffi/`**:
    - Both crates enforce `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unimplemented)]`.
    - Always propagate typed errors via `Result`.
-2. **Cryptography, Sync Protocol & FFI Redlines**:
+2. **Cryptography, Sync Protocol & FFI Standards**:
    - Preserve `zeroize` / `Zeroizing<T>` memory erasure on all key material, passwords, OTP secrets, temporary pairing keys, and serialization buffers.
    - Never expose raw OTP secrets or private notes through list summary DTOs.
    - Any change to cryptography, `sync.rs`, `sync_protocol.rs`, or `ffi/` **must** include dedicated unit/integration tests covering failure and boundary cases.
@@ -49,26 +49,29 @@ Thank you for contributing to FolioKey! Please review the licensing rules, archi
 
 1. **Rust Shared Core & FFI (cross-platform, no frontend needed)**:
    ```bash
-   cargo test -p foliokey-core -p foliokey-ffi
+   cargo test --locked -p foliokey-core -p foliokey-ffi
+   cargo clippy --locked -p foliokey-core -p foliokey-ffi --all-targets -- -D warnings
    ```
 2. **Full Rust Workspace (requires `desktop/dist/` built first)**:
    ```bash
    cd desktop
-   npm install
+   npm ci
    npm run build
    cd ..
-   cargo test --workspace
+   cargo test --locked --workspace
+   cargo clippy --locked -p foliokey-desktop --all-targets -- -D warnings
    ```
 3. **Android Native Client (when modifying `ffi/` or `android/`)**:
    - Ensure `ANDROID_NDK_HOME` is set, `rustup target add aarch64-linux-android` and `cargo install cargo-ndk` are installed, and compile the native library into `android/app/src/main/jniLibs/arm64-v8a/` first:
      ```bash
      cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p foliokey-ffi
      ```
-   - Regenerate UniFFI Kotlin bindings only if FFI signatures changed, then verify Gradle compilation without committing `.so` binaries or local keystore files:
+   - **UniFFI Binding Regeneration**: Any edit under `ffi/src/` (including `///` doc comments) changes UniFFI interface checksums and requires regenerating `android/app/src/main/java/com/antelopee/foliokey/ffi/foliokey_ffi.kt`. Because `[profile.release]` enables `strip = "symbols"`, **do NOT run `uniffi-bindgen` against the Release `.so`**; build an unstripped host debug library first (`cargo build -p foliokey-ffi`) and pass `--config ffi/uniffi.toml` along with `target/debug/foliokey_ffi.dll` (Windows), `target/debug/libfoliokey_ffi.so` (Linux), or `target/debug/libfoliokey_ffi.dylib` (macOS).
+   - Verify Gradle compilation without committing `.so` binaries or local keystore files (copy `android/keystore.properties.example` to `android/keystore.properties` for release signing, or pass `-PallowDebugSigningForRelease=true` for local unsigned checks):
      ```bash
      cd android
      # Windows:
-     .\gradlew.bat compileReleaseKotlin
+     .\gradlew.bat compileDebugKotlin compileReleaseKotlin lintDebug -PallowDebugSigningForRelease=true
      # Linux / macOS:
-     ./gradlew compileReleaseKotlin
+     ./gradlew compileDebugKotlin compileReleaseKotlin lintDebug -PallowDebugSigningForRelease=true
      ```

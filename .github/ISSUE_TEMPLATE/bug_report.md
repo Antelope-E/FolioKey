@@ -12,7 +12,7 @@ labels: bug
 ## Environment / 运行环境
 
 - **Platform / 平台**: <!-- Windows Desktop / Android / Rust Core -->
-- **App Version / 版本号**: <!-- e.g. v0.3.0 -->
+- **App Version / 版本号**: <!-- e.g. v1.0.0 -->
 - **OS / 系统版本**: <!-- e.g. Windows 11 23H2 / Android 14 -->
 
 ## Description / 问题描述

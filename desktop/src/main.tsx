@@ -10,6 +10,54 @@ declare global {
   }
 }
 
+const THEME_STORAGE_KEY = "foliokey.themeMode";
+
+function applyInitialCachedTheme(): void {
+  try {
+    const cached = window.localStorage.getItem(THEME_STORAGE_KEY);
+    const prefersDark =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const isDark =
+      cached === "dark" || (cached !== "light" && prefersDark);
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+    document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+  } catch {
+    // Ignore storage or matchMedia failures during bootstrap.
+  }
+}
+
+function isEditableContextTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  if (target instanceof HTMLTextAreaElement) {
+    return !target.disabled && !target.readOnly;
+  }
+  if (target instanceof HTMLInputElement) {
+    if (target.disabled || target.readOnly) {
+      return false;
+    }
+    const kind = (target.type || "text").toLowerCase();
+    return ![
+      "range",
+      "button",
+      "submit",
+      "reset",
+      "checkbox",
+      "radio",
+      "file",
+      "color",
+    ].includes(kind);
+  }
+  return false;
+}
+
+applyInitialCachedTheme();
+
 if (!window.__foliokeyGlobalErrorsInstalled) {
   window.__foliokeyGlobalErrorsInstalled = true;
   window.addEventListener("error", (event) => {
@@ -27,6 +75,12 @@ if (!window.__foliokeyGlobalErrorsInstalled) {
         : "UnhandledRejection";
     console.error("[FolioKey UnhandledRejection]", name);
     event.preventDefault();
+  });
+  // Allow native OS context menu only on editable controls (restores mouse paste); suppress elsewhere.
+  window.addEventListener("contextmenu", (event) => {
+    if (!isEditableContextTarget(event.target)) {
+      event.preventDefault();
+    }
   });
 }
 

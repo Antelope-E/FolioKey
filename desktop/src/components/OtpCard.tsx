@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
@@ -39,6 +39,7 @@ interface OtpCardProps {
   nextOtpThresholdSecs: number;
   isOverlay?: boolean;
   staticMode?: boolean;
+  paused?: boolean;
   onCardCopy: (uuid: string) => void;
   onDirectCopy: (uuid: string, useNext?: boolean) => void;
   onToggleFavorite: (uuid: string) => void;
@@ -78,6 +79,7 @@ export const OtpCard = memo(function OtpCard({
   nextOtpThresholdSecs,
   isOverlay = false,
   staticMode = false,
+  paused = false,
   onCardCopy,
   onDirectCopy,
   onToggleFavorite,
@@ -131,8 +133,15 @@ export const OtpCard = memo(function OtpCard({
     setIconFailed(false);
   }, [iconUrl]);
 
+  const handleCopyNext = useCallback(() => {
+    onDirectCopy(entry.uuid, true);
+  }, [onDirectCopy, entry.uuid]);
+
+  const effectiveStatic = staticMode || isOverlay || paused;
+
   const safeIssuer = entry.issuer ?? "";
   const safeName = entry.name ?? "";
+  const issuerDisplay = entry.issuer || entry.name || "未命名账号";
   const safeEntryType = entry.entry_type ?? "";
   const monogram = getMonogramAvatar(safeIssuer, safeName);
   const compact = density === "compact";
@@ -275,8 +284,11 @@ export const OtpCard = memo(function OtpCard({
                 {entry.favorite && (
                   <Star className="h-3 w-3 text-warn fill-warn shrink-0" />
                 )}
-                <span className="text-xs font-semibold text-ink truncate">
-                  {entry.issuer || entry.name || "未命名账号"}
+                <span
+                  className="text-xs font-semibold text-ink truncate"
+                  title={issuerDisplay}
+                >
+                  {issuerDisplay}
                 </span>
                 {typeBadge && (
                   <span className="fk-compact-type-badge text-[10px] font-mono rounded bg-line/[0.05] border border-hairline px-1 py-0 text-inkSub shrink-0">
@@ -284,7 +296,10 @@ export const OtpCard = memo(function OtpCard({
                   </span>
                 )}
               </div>
-              <div className="text-[11px] text-inkSub truncate">
+              <div
+                className="text-[11px] text-inkSub truncate"
+                title={entry.name || undefined}
+              >
                 {entry.name || "—"}
               </div>
             </div>
@@ -320,8 +335,8 @@ export const OtpCard = memo(function OtpCard({
                     nextOtpThresholdSecs={nextOtpThresholdSecs}
                     isHidden={isHidden}
                     compact={true}
-                    staticMode={staticMode || isOverlay}
-                    onCopyNext={() => onDirectCopy(entry.uuid, true)}
+                    staticMode={effectiveStatic}
+                    onCopyNext={handleCopyNext}
                   />
                 )}
 
@@ -379,7 +394,7 @@ export const OtpCard = memo(function OtpCard({
             period={totp.period}
             syncEpoch={syncEpoch}
             compact={true}
-            staticMode={staticMode || isOverlay}
+            staticMode={effectiveStatic}
           />
         )}
       </div>
@@ -416,8 +431,11 @@ export const OtpCard = memo(function OtpCard({
             {entry.favorite && (
               <Star className="h-3 w-3 text-warn fill-warn shrink-0" />
             )}
-            <span className="text-xs font-semibold text-ink truncate">
-              {entry.issuer || entry.name || "未命名账号"}
+            <span
+              className="text-xs font-semibold text-ink truncate"
+              title={issuerDisplay}
+            >
+              {issuerDisplay}
             </span>
             {typeBadge && (
               <span className="fk-std-hide-narrow text-[10px] font-mono rounded bg-line/[0.05] border border-hairline px-1.5 py-0 text-inkSub shrink-0">
@@ -425,7 +443,10 @@ export const OtpCard = memo(function OtpCard({
               </span>
             )}
           </div>
-          <div className="text-[11px] text-inkSub truncate mt-0.5">
+          <div
+            className="text-[11px] text-inkSub truncate mt-0.5"
+            title={entry.name || undefined}
+          >
             {entry.name || "—"}
           </div>
         </div>
@@ -460,8 +481,8 @@ export const OtpCard = memo(function OtpCard({
               nextOtpThresholdSecs={nextOtpThresholdSecs}
               isHidden={isHidden}
               compact={false}
-              staticMode={staticMode || isOverlay}
-              onCopyNext={() => onDirectCopy(entry.uuid, true)}
+              staticMode={effectiveStatic}
+              onCopyNext={handleCopyNext}
             />
           )}
 
@@ -557,7 +578,7 @@ export const OtpCard = memo(function OtpCard({
           period={totp.period}
           syncEpoch={syncEpoch}
           compact={false}
-          staticMode={staticMode || isOverlay}
+          staticMode={effectiveStatic}
         />
       )}
     </div>

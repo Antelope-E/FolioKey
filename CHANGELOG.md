@@ -4,6 +4,36 @@ All notable changes to FolioKey are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-23
+
+First general availability (GA) release of FolioKey.
+
+### Cryptography & Vault Reliability
+- Upgraded the default vault key derivation parameters to `scrypt (N = 65,536, r = 8, p = 2)` (64 MiB memory, 4× prior work factor) while retaining full import/export compatibility with standard Aegis Vault v1.
+- Upgraded encrypted sync metadata storage to the `FKSM\x02` container format, generating a fresh random 32-byte salt on every write and deriving an independent `AES-256-GCM` key from the vault master key via `HKDF-SHA256`, with transparent migration from legacy `FKSM\x01`.
+- Added user-confirmed archive-and-rebuild unlock recovery when companion sync metadata is corrupted, avoiding lockouts while preserving the corrupted file for inspection.
+- Enforced bounded parsing and stricter local KDF validation guards across vault and sync metadata deserialization.
+
+### Windows Desktop Hardening & UX
+- Changed optional Windows DPAPI quick unlock to **disabled by default (explicit opt-in)** and separated DPAPI entropy by purpose (`QuickUnlock.v2`, `SyncPeers.v1`).
+- Enabled screen-capture and recording protection by default via `SetWindowDisplayAffinity`, and added automatic vault locking on `Win+L` session lock and system suspend/resume.
+- Added DLL sideloading defenses (`/DEPENDENTLOADFLAG:0x800` linker flag and `SetDefaultDllDirectories`), sanitized WebView2 environment variables in Release builds, and minimized Tauri IPC capabilities.
+- Polished vault interaction reliability, input guards, and error feedback across desktop dialogs and settings.
+
+### LAN Sync Protocol Hardening
+- Enforced private-subnet gating on LAN sync traffic, tightened frame and timestamp bounds against replay and skew attacks, and added immediate out-of-band peer revocation.
+
+### Android Security & Lifecycle
+- Hardened hardware-backed biometric unlock (`BIOMETRIC_STRONG` `CryptoObject`) with transient Keystore exception handling to prevent accidental key deletion.
+- Enforced `FLAG_SECURE` across the main window and all modal dialogs, added background auto-lock, and implemented Android 10+ sensitive clipboard catch-up clearing after process kill.
+- Added `networkSecurityConfig` disallowing cleartext network traffic (`cleartextTrafficPermitted="false"`) and packaged 16 KB page-aligned native libraries.
+- Enforced release keystore verification by default in Gradle Release builds (providing `android/keystore.properties.example` and explicit `-PallowDebugSigningForRelease=true` for local unsigned checks).
+
+### Compatibility & Upgrade Notes
+- **Seamless upgrade from `v0.3.x` / `v0.4.0`**: Existing vaults, paired LAN peers, and settings load automatically.
+- **One-way format upgrades**: `sync_meta.enc` upgrades transparently from `FKSM\x01` to `FKSM\x02` on the next write; vaults re-saved with upgraded `scrypt` parameters (`N = 65,536, r = 8, p = 2`) remain compatible with standard Aegis Vault v1 readers supporting those parameters, though older FolioKey versions expecting `FKSM\x01` cannot read `FKSM\x02` metadata.
+- **Windows DPAPI Quick Unlock**: Existing DPAPI quick-unlock blobs migrate cleanly to domain-separated entropy; new installations keep Quick Unlock turned off unless explicitly enabled in Settings.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

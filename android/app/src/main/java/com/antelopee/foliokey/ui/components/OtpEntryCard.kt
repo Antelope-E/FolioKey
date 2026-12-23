@@ -342,8 +342,10 @@ fun OtpEntryCard(
         if (fromSnap > 0) fromSnap else entry.period.toInt().coerceAtLeast(1)
     }
 
-    val remainingSecs = remember(currentSec, periodSecs, entry.otpType) {
-        if (entry.otpType == FfiOtpType.HOTP) {
+    val isOtherType = entry.otpType == FfiOtpType.OTHER
+    val isTimedOtp = entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM
+    val remainingSecs = remember(currentSec, periodSecs, isTimedOtp) {
+        if (!isTimedOtp) {
             0
         } else {
             val safeSec = currentSec.coerceAtLeast(0L)
@@ -353,7 +355,7 @@ fun OtpEntryCard(
         }
     }
 
-    val hasValidNextCode = entry.otpType != FfiOtpType.HOTP && !snapshot?.nextCode.isNullOrBlank()
+    val hasValidNextCode = isTimedOtp && !snapshot?.nextCode.isNullOrBlank()
     val showNextCode = remember(
         hasValidNextCode,
         nextOtpMode,
@@ -372,9 +374,10 @@ fun OtpEntryCard(
     }
 
     val targetCodeColor = when {
+        isOtherType -> fk.textSecondary
         isMasked -> fk.textSecondary
-        entry.otpType != FfiOtpType.HOTP && remainingSecs <= 3 -> fk.danger
-        entry.otpType != FfiOtpType.HOTP && remainingSecs <= 5 -> fk.warning
+        isTimedOtp && remainingSecs <= 3 -> fk.danger
+        isTimedOtp && remainingSecs <= 5 -> fk.warning
         else -> fk.codeHero
     }
     val codeColor by animateColorAsState(
@@ -689,8 +692,9 @@ private fun SingleStandardContent(
                 onExpandChange = onMenuExpandChange,
                 isMasked = isMasked,
                 globalMasked = globalMasked,
+                isOtherType = entry.otpType == FfiOtpType.OTHER,
                 isFavorite = entry.favorite,
-                nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
+                nextCode = if (entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM) nextCodeValue else null,
                 onCopyNextCode = onCopyNextCode,
                 onToggleReveal = onToggleReveal,
                 onToggleFavorite = onToggleFavorite,
@@ -706,70 +710,74 @@ private fun SingleStandardContent(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                horizontalAlignment = Alignment.Start,
-                modifier = Modifier.weight(1f),
+        if (entry.otpType == FfiOtpType.OTHER) {
+            OtherOtpTypeBadge(fk = fk, compact = false)
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                AnimatedOtpCodeText(
-                    displayCode = displayCode,
-                    color = codeColor,
-                    maxFontSize = style.codeFontSize,
-                    letterSpacing = style.codeLetterSpacing,
-                    textAlign = TextAlign.Start,
-                )
-
-                if (!snapshot?.error.isNullOrBlank()) {
-                    Text(
-                        text = snapshot?.error.orEmpty(),
-                        color = fk.danger,
-                        style = MaterialTheme.typography.bodySmall,
+                Column(
+                    horizontalAlignment = Alignment.Start,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    AnimatedOtpCodeText(
+                        displayCode = displayCode,
+                        color = codeColor,
+                        maxFontSize = style.codeFontSize,
+                        letterSpacing = style.codeLetterSpacing,
+                        textAlign = TextAlign.Start,
                     )
-                }
 
-                if (entry.otpType != FfiOtpType.HOTP && nextOtpMode != NextOtpMode.OFF) {
-                    Spacer(modifier = Modifier.height(1.dp))
-                    Box(
-                        contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier.heightIn(min = style.nextCodeSlotHeight),
-                    ) {
-                        if (showNextCode && !nextCodeValue.isNullOrBlank()) {
-                            ReadOnlyNextCodeText(
-                                nextCode = nextCodeValue,
-                                isMasked = isMasked,
-                                compactSpaceOmit = compactSpaceOmit,
-                                fontSize = style.nextCodeFontSize,
-                                color = fk.textSecondary.copy(alpha = nextCodeAlpha),
-                                textAlign = TextAlign.Start,
-                            )
+                    if (!snapshot?.error.isNullOrBlank()) {
+                        Text(
+                            text = snapshot?.error.orEmpty(),
+                            color = fk.danger,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    if (entry.otpType != FfiOtpType.HOTP && nextOtpMode != NextOtpMode.OFF) {
+                        Spacer(modifier = Modifier.height(1.dp))
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier.heightIn(min = style.nextCodeSlotHeight),
+                        ) {
+                            if (showNextCode && !nextCodeValue.isNullOrBlank()) {
+                                ReadOnlyNextCodeText(
+                                    nextCode = nextCodeValue,
+                                    isMasked = isMasked,
+                                    compactSpaceOmit = compactSpaceOmit,
+                                    fontSize = style.nextCodeFontSize,
+                                    color = fk.textSecondary.copy(alpha = nextCodeAlpha),
+                                    textAlign = TextAlign.Start,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            if (entry.otpType == FfiOtpType.HOTP) {
-                HotpStepControl(
-                    counter = entry.counter,
-                    fk = fk,
-                    compact = false,
-                    onClick = onIncrementHotp,
-                )
-            } else {
-                CountdownRing(
-                    periodSecs = periodSecs,
-                    remainingSecs = remainingSecs,
-                    frameTimeMsProvider = frameTimeMsProvider,
-                    accentColor = fk.accent,
-                    warningColor = fk.warning,
-                    dangerColor = fk.danger,
-                    trackColor = fk.border,
-                    ringSize = style.ringSize,
-                    strokeWidth = 2.8.dp,
-                    fontSizeSp = 10,
-                )
+                if (entry.otpType == FfiOtpType.HOTP) {
+                    HotpStepControl(
+                        counter = entry.counter,
+                        fk = fk,
+                        compact = false,
+                        onClick = onIncrementHotp,
+                    )
+                } else {
+                    CountdownRing(
+                        periodSecs = periodSecs,
+                        remainingSecs = remainingSecs,
+                        frameTimeMsProvider = frameTimeMsProvider,
+                        accentColor = fk.accent,
+                        warningColor = fk.warning,
+                        dangerColor = fk.danger,
+                        trackColor = fk.border,
+                        ringSize = style.ringSize,
+                        strokeWidth = 2.8.dp,
+                        fontSizeSp = 10,
+                    )
+                }
             }
         }
     }
@@ -851,32 +859,38 @@ private fun SingleCompactOrMinimalContent(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            val reserveNextSlot = entry.otpType != FfiOtpType.HOTP && nextOtpMode != NextOtpMode.OFF
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                AnimatedOtpCodeText(
-                    displayCode = displayCode,
-                    color = codeColor,
-                    maxFontSize = style.codeFontSize,
-                    letterSpacing = style.codeLetterSpacing,
-                    textAlign = TextAlign.Center,
-                )
-                if (reserveNextSlot) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.heightIn(min = style.nextCodeSlotHeight),
-                    ) {
-                        if (showNextCode && !nextCodeValue.isNullOrBlank()) {
-                            ReadOnlyNextCodeText(
-                                nextCode = nextCodeValue,
-                                isMasked = isMasked,
-                                compactSpaceOmit = compactSpaceOmit,
-                                fontSize = style.nextCodeFontSize,
-                                color = fk.textSecondary.copy(alpha = nextCodeAlpha),
-                                textAlign = TextAlign.Center,
-                            )
+            val isOtherType = entry.otpType == FfiOtpType.OTHER
+            val isTimedOtp = entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM
+            val reserveNextSlot = isTimedOtp && nextOtpMode != NextOtpMode.OFF
+            if (isOtherType) {
+                OtherOtpTypeBadge(fk = fk, compact = true)
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    AnimatedOtpCodeText(
+                        displayCode = displayCode,
+                        color = codeColor,
+                        maxFontSize = style.codeFontSize,
+                        letterSpacing = style.codeLetterSpacing,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (reserveNextSlot) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.heightIn(min = style.nextCodeSlotHeight),
+                        ) {
+                            if (showNextCode && !nextCodeValue.isNullOrBlank()) {
+                                ReadOnlyNextCodeText(
+                                    nextCode = nextCodeValue,
+                                    isMasked = isMasked,
+                                    compactSpaceOmit = compactSpaceOmit,
+                                    fontSize = style.nextCodeFontSize,
+                                    color = fk.textSecondary.copy(alpha = nextCodeAlpha),
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         }
                     }
                 }
@@ -890,7 +904,7 @@ private fun SingleCompactOrMinimalContent(
                     compact = true,
                     onClick = onIncrementHotp,
                 )
-            } else if (!isMinimal && style.ringSize > 0.dp) {
+            } else if (isTimedOtp && !isMinimal && style.ringSize > 0.dp) {
                 Spacer(modifier = Modifier.width(6.dp))
                 CountdownRing(
                     periodSecs = periodSecs,
@@ -911,8 +925,9 @@ private fun SingleCompactOrMinimalContent(
                 onExpandChange = onMenuExpandChange,
                 isMasked = isMasked,
                 globalMasked = globalMasked,
+                isOtherType = isOtherType,
                 isFavorite = entry.favorite,
-                nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
+                nextCode = if (isTimedOtp) nextCodeValue else null,
                 onCopyNextCode = onCopyNextCode,
                 onToggleReveal = onToggleReveal,
                 onToggleFavorite = onToggleFavorite,
@@ -927,7 +942,7 @@ private fun SingleCompactOrMinimalContent(
         }
 
         if (isMinimal) {
-            if (entry.otpType != FfiOtpType.HOTP) {
+            if (entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM) {
                 LinearCountdownBar(
                     periodSecs = periodSecs,
                     frameTimeMsProvider = frameTimeMsProvider,
@@ -1039,8 +1054,9 @@ private fun MultiColumnContent(
                     onExpandChange = onMenuExpandChange,
                     isMasked = isMasked,
                     globalMasked = globalMasked,
+                    isOtherType = entry.otpType == FfiOtpType.OTHER,
                     isFavorite = entry.favorite,
-                    nextCode = if (entry.otpType != FfiOtpType.HOTP) nextCodeValue else null,
+                    nextCode = if (entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM) nextCodeValue else null,
                     onCopyNextCode = onCopyNextCode,
                     onToggleReveal = onToggleReveal,
                     onToggleFavorite = onToggleFavorite,
@@ -1057,6 +1073,21 @@ private fun MultiColumnContent(
             Spacer(modifier = Modifier.height(if (isMinimal) 1.5.dp else 3.dp))
 
             when {
+                entry.otpType == FfiOtpType.OTHER -> {
+                    OtherOtpTypeBadge(fk = fk, compact = true)
+                    if (!isMinimal && footer.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = footer,
+                            color = fk.textSecondary,
+                            fontSize = style.accountFontSize,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(platformStyle = NoFontPaddingPlatformStyle),
+                        )
+                    }
+                }
+
                 // 2-col & 3-col STANDARD: 4 full rows
                 style.density == CardDensity.STANDARD -> {
                     AnimatedOtpCodeText(
@@ -1344,7 +1375,7 @@ private fun MultiColumnContent(
             }
         }
 
-        if (entry.otpType != FfiOtpType.HOTP) {
+        if (entry.otpType == FfiOtpType.TOTP || entry.otpType == FfiOtpType.STEAM) {
             LinearCountdownBar(
                 periodSecs = periodSecs,
                 frameTimeMsProvider = frameTimeMsProvider,
@@ -1524,6 +1555,7 @@ private fun EntryActionMenuButton(
     onExpandChange: (Boolean) -> Unit,
     isMasked: Boolean,
     globalMasked: Boolean,
+    isOtherType: Boolean,
     isFavorite: Boolean,
     nextCode: String?,
     onCopyNextCode: (String) -> Unit,
@@ -1555,7 +1587,7 @@ private fun EntryActionMenuButton(
             expanded = expanded,
             onDismissRequest = { onExpandChange(false) },
         ) {
-            if (globalMasked) {
+            if (globalMasked && !isOtherType) {
                 FolioDropdownItem(
                     text = if (isMasked) "显示验证码" else "隐藏验证码",
                     icon = if (isMasked) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
@@ -1565,7 +1597,7 @@ private fun EntryActionMenuButton(
                     },
                 )
             }
-            if (!nextCode.isNullOrBlank()) {
+            if (!isOtherType && !nextCode.isNullOrBlank()) {
                 FolioDropdownItem(
                     text = "复制下一周期码",
                     icon = Icons.Outlined.ContentCopy,
@@ -1592,14 +1624,16 @@ private fun EntryActionMenuButton(
                     onEdit()
                 },
             )
-            FolioDropdownItem(
-                text = "离线迁移二维码",
-                icon = Icons.Outlined.QrCode2,
-                onClick = {
-                    onExpandChange(false)
-                    onExportQr()
-                },
-            )
+            if (!isOtherType) {
+                FolioDropdownItem(
+                    text = "离线迁移二维码",
+                    icon = Icons.Outlined.QrCode2,
+                    onClick = {
+                        onExpandChange(false)
+                        onExportQr()
+                    },
+                )
+            }
             FolioDropdownItem(
                 text = "删除",
                 icon = Icons.Outlined.Delete,
@@ -1611,6 +1645,36 @@ private fun EntryActionMenuButton(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun OtherOtpTypeBadge(
+    fk: FolioKeyColors,
+    compact: Boolean,
+) {
+    Surface(
+        color = fk.input,
+        shape = RoundedCornerShape(if (compact) 6.dp else 8.dp),
+        modifier = Modifier.border(
+            width = 1.dp,
+            color = fk.border,
+            shape = RoundedCornerShape(if (compact) 6.dp else 8.dp),
+        ),
+    ) {
+        Text(
+            text = if (compact) "非标准" else "非标准类型",
+            color = fk.textSecondary,
+            fontSize = if (compact) 10.sp else 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            style = TextStyle(platformStyle = NoFontPaddingPlatformStyle),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 6.dp else 9.dp,
+                vertical = if (compact) 2.dp else 5.dp,
+            ),
+        )
     }
 }
 

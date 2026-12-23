@@ -1,6 +1,12 @@
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented
+    )
 )]
 
 mod autostart;
@@ -18,7 +24,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::Duration;
@@ -40,6 +46,12 @@ const CRASH_SUMMARY_MAX_CHARS: usize = 200;
 
 static CRASH_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 pub(crate) static CRASH_LOG_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static SYSTEM_LOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static SYSTEM_LOCK_STOPPED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SYSTEM_LOCK_APP: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
 
 fn set_crash_log_dir(dir: Option<PathBuf>) {
     let slot = CRASH_LOG_DIR.get_or_init(|| Mutex::new(None));
@@ -54,15 +66,82 @@ fn current_crash_log_dir() -> Option<PathBuf> {
         .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()))
 }
 
+#[cfg(windows)]
+fn known_roaming_app_data_dir() -> Option<PathBuf> {
+    use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_RoamingAppData, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG,
+    };
+
+    // Safety: `SHGetKnownFolderPath` allocates with CoTaskMemAlloc; we release it with CoTaskMemFree.
+    let pwstr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_RoamingAppData,
+            KNOWN_FOLDER_FLAG(0),
+            HANDLE::default(),
+        )
+        .ok()?
+    };
+    if pwstr.0.is_null() {
+        return None;
+    }
+    struct CoTaskGuard(*mut c_void);
+    impl Drop for CoTaskGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(Some(self.0));
+                }
+            }
+        }
+    }
+    let _guard = CoTaskGuard(pwstr.0.cast::<c_void>());
+    let mut len = 0usize;
+    unsafe {
+        while len < 32_768 && *pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(pwstr.0, len);
+        if slice.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(slice)))
+    }
+}
+
 fn seed_default_crash_log_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("com.antelopee.foliokey"))
+        known_roaming_app_data_dir()
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .map(|p| p.join("com.antelopee.foliokey"))
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_basename(file: &str) -> &str {
@@ -74,10 +153,79 @@ fn extract_basename(file: &str) -> &str {
     }
 }
 
+fn is_source_location_token(token: &str) -> bool {
+    let Some((file, rest)) = token.split_once(':') else {
+        return false;
+    };
+    let lower_file = file.to_ascii_lowercase();
+    let has_ext =
+        lower_file.ends_with(".rs") || lower_file.ends_with(".ts") || lower_file.ends_with(".tsx");
+    if !has_ext || file.contains('\\') || file.contains('/') {
+        return false;
+    }
+    let mut parts = rest.split(':');
+    let Some(line) = parts.next() else {
+        return false;
+    };
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(col) => {
+            !col.is_empty() && col.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none()
+        }
+    }
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "pin",
+    ];
+    let lower = key.to_ascii_lowercase();
+    SUFFIXES.iter().any(|suffix| {
+        lower == *suffix
+            || lower
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn is_path_text(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1] == b'\\' && !s.starts_with("\\\\ ") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("\\users\\")
+        || lower.starts_with("/users/")
+        || lower.starts_with("/home/")
+        || lower.starts_with("\\\\?\\")
+        || lower.starts_with("file://")
+        || lower.contains("\\users\\")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || s.contains("\\\\")
+}
+
 fn looks_like_sensitive_uri_start(chars: &[char], idx: usize) -> bool {
-    let slice: String = chars[idx..chars.len().min(idx + 16)].iter().collect();
+    let slice: String = chars[idx..chars.len().min(idx + 24)].iter().collect();
     let lower = slice.to_ascii_lowercase();
-    lower.starts_with("otpauth://") || lower.starts_with("foliokey-pair://")
+    lower.starts_with("otpauth://")
+        || lower.starts_with("otpauth-migration://")
+        || lower.starts_with("foliokey-pair://")
 }
 
 fn looks_like_path_start(chars: &[char], idx: usize) -> bool {
@@ -88,15 +236,183 @@ fn looks_like_path_start(chars: &[char], idx: usize) -> bool {
     {
         return true;
     }
-    let slice: String = chars[idx..chars.len().min(idx + 16)].iter().collect();
+    // Detect UNC paths (`\\server\share\...`).
+    if idx + 3 < chars.len()
+        && chars[idx] == '\\'
+        && chars[idx + 1] == '\\'
+        && chars[idx + 2] != '?'
+        && !chars[idx + 2].is_whitespace()
+    {
+        return true;
+    }
+    let slice: String = chars[idx..chars.len().min(idx + 24)].iter().collect();
     let lower = slice.to_ascii_lowercase();
     lower.starts_with("\\users\\")
         || lower.starts_with("/users/")
         || lower.starts_with("/home/")
         || lower.starts_with("\\\\?\\")
         || lower.starts_with("file://")
-        || lower.starts_with("otpauth://")
-        || lower.starts_with("foliokey-pair://")
+}
+
+fn is_steam_guard_code(token: &str) -> bool {
+    if token.len() != 5 {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut has_digit = false;
+    for b in token.bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        } else {
+            return false;
+        }
+    }
+    has_upper && has_digit
+}
+
+fn is_high_entropy_secret_token(token: &str) -> bool {
+    if token.len() < 8 || is_source_location_token(token) {
+        return false;
+    }
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_special = false;
+    for c in token.chars() {
+        if c.is_ascii_lowercase() {
+            has_lower = true;
+        } else if c.is_ascii_uppercase() {
+            has_upper = true;
+        } else if c.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(
+            c,
+            '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '~' | '?' | '=' | '+'
+        ) {
+            has_special = true;
+        }
+    }
+    let classes = u8::from(has_lower) + u8::from(has_upper) + u8::from(has_digit);
+    if has_special && classes >= 2 {
+        return true;
+    }
+    token.len() >= 12 && classes == 3
+}
+
+fn redact_atom(atom: &str) -> String {
+    if atom.is_empty() || is_source_location_token(atom) {
+        return atom.to_owned();
+    }
+    let lower = atom.to_ascii_lowercase();
+    if lower.contains("otpauth://")
+        || lower.contains("otpauth-migration://")
+        || lower.contains("foliokey-pair://")
+    {
+        return "<redacted>".to_owned();
+    }
+    if let Some(at_pos) = atom.find('@') {
+        if at_pos > 0 && atom[at_pos + 1..].contains('.') {
+            return "<email>".to_owned();
+        }
+    }
+    if is_path_text(atom) {
+        return "<path>".to_owned();
+    }
+    let all_digits = atom.chars().all(|c| c.is_ascii_digit());
+    if (all_digits && atom.len() >= 5) || is_steam_guard_code(atom) {
+        return "<redacted>".to_owned();
+    }
+    let is_long_secret = atom.len() >= 16
+        && atom
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
+    if is_long_secret || is_high_entropy_secret_token(atom) {
+        return "<redacted>".to_owned();
+    }
+    atom.to_owned()
+}
+
+fn find_kv_separator(token: &str) -> Option<usize> {
+    let bytes = token.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            return Some(idx);
+        }
+        if b == b':' {
+            // Skip URI scheme `://` and Windows drive prefix `C:\` / `C:/`.
+            if bytes.get(idx + 1..idx + 3) == Some(b"//") {
+                continue;
+            }
+            if idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && matches!(bytes.get(idx + 1), Some(b'\\' | b'/'))
+            {
+                continue;
+            }
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Continues consuming a path value across internal spaces (e.g. `C:\Users\alice\My Vault\vault.json`)
+/// while stopping before trailing prose or `key=val` / `key:val` / source-location tokens.
+fn consume_path_tail(chars: &[char], mut i: usize) -> usize {
+    let is_delim = |c: char| matches!(c, '\n' | '\r' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>');
+    while i < chars.len() && !is_delim(chars[i]) {
+        if chars[i].is_whitespace() {
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() && !is_delim(chars[look]) {
+                look += 1;
+            }
+            if look >= chars.len() || is_delim(chars[look]) {
+                break;
+            }
+            let mut word_end = look;
+            while word_end < chars.len() && !chars[word_end].is_whitespace() && !is_delim(chars[word_end])
+            {
+                word_end += 1;
+            }
+            let next_word: String = chars[look..word_end].iter().collect();
+            let next_lower = next_word.to_ascii_lowercase();
+            // Stop before prose prepositions, kv pairs, URIs, or source locations.
+            if matches!(next_lower.as_str(), "at" | "in" | "on" | "next" | "ok" | "err")
+                || is_source_location_token(&next_word)
+                || find_kv_separator(&next_word).is_some()
+                || next_lower.contains("://")
+            {
+                break;
+            }
+            // Peek ahead: keep absorbing spaced directory segments only if path separator continues.
+            let mut keep = next_word.contains('\\') || next_word.contains('/');
+            if !keep {
+                let mut rest = word_end;
+                while rest < chars.len() && chars[rest].is_whitespace() && !is_delim(chars[rest]) {
+                    rest += 1;
+                }
+                let mut rest_end = rest;
+                while rest_end < chars.len()
+                    && !chars[rest_end].is_whitespace()
+                    && !is_delim(chars[rest_end])
+                {
+                    rest_end += 1;
+                }
+                let peek: String = chars[rest..rest_end].iter().collect();
+                if peek.contains('\\') || peek.contains('/') {
+                    keep = true;
+                }
+            }
+            if keep {
+                i = word_end;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn redact_sensitive_runs(input: &str) -> String {
@@ -109,10 +425,7 @@ fn redact_sensitive_runs(input: &str) -> String {
             out.push_str("<redacted>");
             while i < chars.len()
                 && !chars[i].is_whitespace()
-                && !matches!(
-                    chars[i],
-                    '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>'
-                )
+                && !matches!(chars[i], '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
             {
                 i += 1;
             }
@@ -120,57 +433,57 @@ fn redact_sensitive_runs(input: &str) -> String {
         }
         if looks_like_path_start(&chars, i) {
             out.push_str("<path>");
-            while i < chars.len()
-                && !matches!(
-                    chars[i],
-                    '\n' | '\r' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>'
-                )
-            {
-                i += 1;
-            }
+            i = consume_path_tail(&chars, i);
             continue;
         }
 
         let ch = chars[i];
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '/' | '-' | '.') {
+        if !ch.is_whitespace()
+            && !matches!(
+                ch,
+                '"' | '\'' | ',' | ';' | '&' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+        {
             let start = i;
             while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || matches!(chars[i], '_' | '+' | '/' | '-' | '.' | '@'))
+                && !chars[i].is_whitespace()
+                && !matches!(
+                    chars[i],
+                    '"' | '\'' | ',' | ';' | '&' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                )
             {
                 i += 1;
             }
-            if i.saturating_sub(start) >= 14 {
-                while i < chars.len() && chars[i] == '=' {
-                    i += 1;
-                }
-            }
             let token: String = chars[start..i].iter().collect();
-            if let Some(at_pos) = token.find('@') {
-                if at_pos > 0 && token[at_pos + 1..].contains('.') {
-                    out.push_str("<email>");
+            if is_source_location_token(&token) {
+                out.push_str(&token);
+                continue;
+            }
+            if let Some(sep_idx) = find_kv_separator(&token) {
+                let lhs = &token[..sep_idx];
+                let sep = &token[sep_idx..sep_idx + 1];
+                let rhs = &token[sep_idx + 1..];
+                let safe_lhs = redact_atom(lhs);
+                if is_sensitive_kv_key(lhs) {
+                    out.push_str(&safe_lhs);
+                    out.push_str(sep);
+                    out.push_str("<redacted>");
                     continue;
                 }
-            }
-            let lower = token.to_ascii_lowercase();
-            if lower.contains("\\users\\") || lower.contains("/users/") || lower.contains("/home/") {
-                out.push_str("<path>");
+                if is_path_text(rhs) {
+                    out.push_str(&safe_lhs);
+                    out.push_str(sep);
+                    out.push_str("<path>");
+                    i = consume_path_tail(&chars, i);
+                    continue;
+                }
+                let safe_rhs = redact_atom(rhs);
+                out.push_str(&safe_lhs);
+                out.push_str(sep);
+                out.push_str(&safe_rhs);
                 continue;
             }
-            let all_digits = !token.is_empty() && token.chars().all(|c| c.is_ascii_digit());
-            if all_digits && token.len() >= 5 {
-                out.push_str("<redacted>");
-                continue;
-            }
-            let is_long_secret = token.len() >= 16
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
-            if is_long_secret {
-                out.push_str("<redacted>");
-                continue;
-            }
-            out.push_str(&token);
+            out.push_str(&redact_atom(&token));
             continue;
         }
 
@@ -181,13 +494,16 @@ fn redact_sensitive_runs(input: &str) -> String {
     out
 }
 
-fn sanitize_crash_text(raw: &str) -> String {
+pub(crate) fn sanitize_crash_text(raw: &str) -> String {
     let redacted = redact_sensitive_runs(raw);
     let single_line: String = redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let collapsed = single_line.split_whitespace().collect::<Vec<&str>>().join(" ");
+    let collapsed = single_line
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ");
     let truncated: String = collapsed.chars().take(CRASH_SUMMARY_MAX_CHARS).collect();
     if truncated.is_empty() {
         "no_detail".to_owned()
@@ -197,7 +513,7 @@ fn sanitize_crash_text(raw: &str) -> String {
 }
 
 fn read_bounded_tail(path: &Path, max_tail: usize) -> Vec<u8> {
-    if max_tail == 0 {
+    if max_tail == 0 || is_reparse_or_symlink(path) {
         return Vec::new();
     }
     let Ok(mut file) = File::open(path) else {
@@ -245,8 +561,14 @@ fn append_redacted_crash_log_inner(
     location: &str,
     raw_summary: &str,
 ) {
+    if is_reparse_or_symlink(dir) {
+        return;
+    }
     let _ = fs::create_dir_all(dir);
     let path = dir.join("crash.log");
+    if is_reparse_or_symlink(&path) {
+        return;
+    }
     let ts = Utc::now().to_rfc3339();
     let version = env!("CARGO_PKG_VERSION");
     let safe_thread = sanitize_crash_text(thread_name);
@@ -258,7 +580,7 @@ fn append_redacted_crash_log_inner(
     );
     let entry_bytes = entry.as_bytes();
 
-    if let Ok(meta) = fs::metadata(&path) {
+    if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.len().saturating_add(entry_bytes.len() as u64) > MAX_CRASH_LOG_BYTES as u64 {
             let max_tail = CRASH_LOG_TAIL_KEEP_BYTES
                 .min(MAX_CRASH_LOG_BYTES.saturating_sub(entry_bytes.len()));
@@ -312,7 +634,12 @@ fn install_panic_hook() {
         let current = thread::current();
         let thread_name = current.name().unwrap_or("unnamed");
         let location = match info.location() {
-            Some(loc) => format!("{}:{}:{}", extract_basename(loc.file()), loc.line(), loc.column()),
+            Some(loc) => format!(
+                "{}:{}:{}",
+                extract_basename(loc.file()),
+                loc.line(),
+                loc.column()
+            ),
             None => "unknown".to_owned(),
         };
         let summary = format_panic_payload(info);
@@ -355,6 +682,129 @@ pub(crate) fn apply_windows_titlebar_theme(window: &WebviewWindow, theme_mode: &
     is_dark
 }
 
+/// Applies `WDA_EXCLUDEFROMCAPTURE` (falling back to `WDA_MONITOR`) when `enabled` is true,
+/// or `WDA_NONE` when disabled.
+pub(crate) fn apply_window_screen_capture_protection(window: &WebviewWindow, enabled: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+        };
+
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        if raw_hwnd.0.is_null() {
+            return;
+        }
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            if enabled {
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+                }
+            } else {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, enabled);
+    }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn harden_webview2_settings(window: &WebviewWindow) {
+    use core::ffi::c_void;
+    use std::ptr;
+    use windows::core::{GUID, HRESULT};
+    use windows::Win32::Foundation::BOOL;
+
+    const IID_ICOREWEBVIEW2SETTINGS3: GUID =
+        GUID::from_u128(0xfdb5ab74_af33_4854_84f0_0a631deb5eba);
+    const IID_ICOREWEBVIEW2SETTINGS4: GUID =
+        GUID::from_u128(0xcb56846c_4168_4d53_b04f_03b6d6796ff2);
+
+    struct RawComGuard(*mut c_void);
+    impl Drop for RawComGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const usize);
+                    if !vtbl.is_null() {
+                        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(*vtbl.add(2));
+                        let _ = release(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn query_com_interface(raw_unk: *mut c_void, iid: &GUID) -> Option<RawComGuard> {
+        if raw_unk.is_null() {
+            return None;
+        }
+        let vtbl = *(raw_unk as *const *const usize);
+        if vtbl.is_null() {
+            return None;
+        }
+        let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(*vtbl);
+        let mut out: *mut c_void = ptr::null_mut();
+        if qi(raw_unk, iid, &mut out).is_ok() && !out.is_null() {
+            Some(RawComGuard(out))
+        } else {
+            None
+        }
+    }
+
+    let _ = window.with_webview(|webview| unsafe {
+        let controller = webview.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        let Ok(settings) = core.Settings() else {
+            return;
+        };
+        let _ = settings.SetAreDevToolsEnabled(false);
+        let _ = settings.SetIsStatusBarEnabled(false);
+
+        if std::mem::size_of_val(&settings) != std::mem::size_of::<*mut c_void>() {
+            return;
+        }
+        let raw_settings: *mut c_void = std::mem::transmute_copy(&settings);
+        if raw_settings.is_null() {
+            return;
+        }
+
+        // ICoreWebView2Settings3::SetAreBrowserAcceleratorKeysEnabled (vtable index 24)
+        if let Some(s3) = query_com_interface(raw_settings, &IID_ICOREWEBVIEW2SETTINGS3) {
+            let vtbl = *(s3.0 as *const *const usize);
+            if !vtbl.is_null() {
+                let set_accel: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT =
+                    std::mem::transmute(*vtbl.add(24));
+                let _ = set_accel(s3.0, BOOL(0));
+            }
+        }
+
+        // ICoreWebView2Settings4::SetIsPasswordAutosaveEnabled (26), SetIsGeneralAutofillEnabled (28)
+        if let Some(s4) = query_com_interface(raw_settings, &IID_ICOREWEBVIEW2SETTINGS4) {
+            let vtbl = *(s4.0 as *const *const usize);
+            if !vtbl.is_null() {
+                let set_pwd_autosave: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT =
+                    std::mem::transmute(*vtbl.add(26));
+                let set_autofill: unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT =
+                    std::mem::transmute(*vtbl.add(28));
+                let _ = set_pwd_autosave(s4.0, BOOL(0));
+                let _ = set_autofill(s4.0, BOOL(0));
+            }
+        }
+    });
+}
+
 #[cfg(windows)]
 fn apply_dwm_attributes_windows(window: &WebviewWindow, is_dark: bool) {
     use core::ffi::c_void;
@@ -372,7 +822,7 @@ fn apply_dwm_attributes_windows(window: &WebviewWindow, is_dark: bool) {
     if raw_hwnd.0.is_null() {
         return;
     }
-    let hwnd = HWND(raw_hwnd.0 as *mut c_void);
+    let hwnd = HWND(raw_hwnd.0);
 
     let dark_mode: u32 = if is_dark { 1 } else { 0 };
     // Safety: `dark_mode` and `caption_color` are valid stack `u32` values for the duration of this call.
@@ -402,6 +852,166 @@ fn apply_dwm_attributes_windows(window: &WebviewWindow, is_dark: bool) {
             (&caption_color as *const u32).cast::<c_void>(),
             size_of::<u32>() as u32,
         );
+    }
+}
+
+#[cfg(windows)]
+fn lock_on_system_event(reason: &'static str) {
+    let app_handle = SYSTEM_LOCK_APP
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
+    let Some(app) = app_handle else {
+        return;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let enabled = state
+        .settings
+        .lock()
+        .map(|s| s.lock_on_system_lock)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    if let Ok(true) = state.lock_internal() {
+        let _ = app.emit("vault-locked", reason);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn system_lock_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, DestroyWindow, PostQuitMessage, PBT_APMSUSPEND, WM_CLOSE, WM_DESTROY,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK,
+    };
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => {
+            lock_on_system_event("system_lock");
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMSUSPEND as usize => {
+            lock_on_system_event("system_suspend");
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+#[cfg(windows)]
+fn spawn_system_lock_watcher(app_handle: tauri::AppHandle) {
+    SYSTEM_LOCK_STOPPED.store(false, Ordering::SeqCst);
+    let slot = SYSTEM_LOCK_APP.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(app_handle);
+    }
+
+    let _ = thread::Builder::new()
+        .name("foliokey-syslock".to_owned())
+        .spawn(|| {
+            use windows::core::w;
+            use windows::Win32::Foundation::{HINSTANCE, HWND};
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::System::RemoteDesktop::{
+                WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
+                TranslateMessage, MSG, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
+            };
+
+            unsafe {
+                let hmodule = match GetModuleHandleW(None) {
+                    Ok(m) => m,
+                    Err(_) => return,
+                };
+                let class_name = w!("FolioKeySessionWatcher");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(system_lock_wndproc),
+                    hInstance: HINSTANCE(hmodule.0),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let Ok(hwnd) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    w!("FolioKeySessionWatcher"),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND::default(),
+                    None,
+                    HINSTANCE(hmodule.0),
+                    None,
+                ) else {
+                    return;
+                };
+
+                if SYSTEM_LOCK_STOPPED.load(Ordering::SeqCst) {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
+
+                SYSTEM_LOCK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+                if SYSTEM_LOCK_STOPPED.load(Ordering::SeqCst) {
+                    SYSTEM_LOCK_HWND.store(0, Ordering::SeqCst);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+
+                SYSTEM_LOCK_HWND.store(0, Ordering::SeqCst);
+            }
+        });
+}
+
+#[cfg(windows)]
+fn stop_system_lock_watcher() {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    SYSTEM_LOCK_STOPPED.store(true, Ordering::SeqCst);
+    if let Some(slot) = SYSTEM_LOCK_APP.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+
+    let raw = SYSTEM_LOCK_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -485,6 +1095,9 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_quit" => {
                 let state = app.state::<AppState>();
                 let _ = state.lock_internal();
+                {
+                    let _drain = state.lock_io();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -581,19 +1194,21 @@ pub fn run() {
                 }
             };
             set_crash_log_dir(Some(data_dir.clone()));
+            storage::sweep_stale_tmp_files(&data_dir);
             let has_vault = vault_exists(&data_dir);
             let settings = match load_or_init_settings(&data_dir) {
                 Ok(s) => s,
                 Err(e) => {
                     let msg = e.to_string();
                     record_startup_error("setup.load_settings", &msg);
-                    return Err(std::io::Error::new(std::io::ErrorKind::Other, msg).into());
+                    return Err(std::io::Error::other(msg).into());
                 }
             };
             let shortcut_cfg = settings.global_shortcut.clone();
             let theme_mode = settings.theme_mode.clone();
             let launch_at_startup = settings.launch_at_startup;
             let silent_start = settings.silent_start;
+            let prevent_screen_capture = settings.prevent_screen_capture;
 
             app.manage(AppState::new(data_dir, settings));
 
@@ -601,11 +1216,11 @@ pub fn run() {
                 let _ = autostart::sync_existing_autostart_path_if_drifted();
             }
 
-            let _launched_via_autostart =
-                std::env::args().any(|arg| arg == autostart::AUTOSTART_ARG);
-
             if let Some(main_window) = app.get_webview_window("main") {
                 apply_windows_titlebar_theme(&main_window, &theme_mode);
+                apply_window_screen_capture_protection(&main_window, prevent_screen_capture);
+                #[cfg(all(windows, not(debug_assertions)))]
+                harden_webview2_settings(&main_window);
                 if let Some(icon) = app.default_window_icon() {
                     let _ = main_window.set_icon(icon.clone());
                 }
@@ -621,11 +1236,12 @@ pub fn run() {
                 if has_vault {
                     register_configured_global_shortcut(app.handle(), &shortcut_cfg);
                 }
-                setup_system_tray(app).map_err(|err| {
+                setup_system_tray(app).inspect_err(|err| {
                     record_startup_error("setup.tray", &err.to_string());
-                    err
                 })?;
                 spawn_auto_lock_watcher(app.handle().clone());
+                #[cfg(windows)]
+                spawn_system_lock_watcher(app.handle().clone());
             }
 
             Ok(())
@@ -649,10 +1265,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_vault_status,
+            commands::get_public_bootstrap_prefs,
             commands::create_vault,
             commands::init_vault_from_aegis,
             commands::unlock_vault,
+            commands::unlock_vault_rebuild_sync_meta,
             commands::unlock_vault_with_dpapi,
+            commands::set_shortcut_recording,
             commands::lock_vault,
             commands::change_vault_password,
             commands::get_workspace_snapshot,
@@ -700,6 +1319,8 @@ pub fn run() {
         Ok(app) => {
             app.run(|app_handle, event| {
                 if let RunEvent::Exit = event {
+                    #[cfg(windows)]
+                    stop_system_lock_watcher();
                     if let Some(state) = app_handle.try_state::<AppState>() {
                         let _ = state.lock_internal();
                         let sync_handle = state.sync_handle();
@@ -713,6 +1334,12 @@ pub fn run() {
                         if shutdown_res.is_err() {
                             eprintln!("FolioKey warning: sync server shutdown timed out after 3s");
                         }
+                        {
+                            let _drain = state.lock_io();
+                        }
+                        state
+                            .clipboard
+                            .clear_if_owned_blocking_for_exit(Duration::from_millis(300));
                     }
                 }
             });
@@ -731,7 +1358,10 @@ mod tests {
     #[test]
     fn extract_basename_strips_windows_and_posix_dirs() {
         assert_eq!(extract_basename(r"C:\Users\alice\proj\src\lib.rs"), "lib.rs");
-        assert_eq!(extract_basename("/home/alice/proj/src/commands.rs"), "commands.rs");
+        assert_eq!(
+            extract_basename("/home/alice/proj/src/commands.rs"),
+            "commands.rs"
+        );
         assert_eq!(extract_basename("main.rs"), "main.rs");
         assert_eq!(extract_basename(""), "unknown");
     }
@@ -761,6 +1391,56 @@ mod tests {
         assert!(!sanitized.contains("foliokey-pair://"));
         assert!(sanitized.contains("next"));
         assert!(sanitized.contains("ok"));
+    }
+
+    #[test]
+    fn sanitize_crash_text_redacts_deep_secrets_steam_migration_unc_and_kv() {
+        let raw = r"p=Ab!9xYz1 steam=K9R2M secret=XYZ123 password=hunter2! token=tok987 pin=4321 uri=otpauth-migration://offline?data=AAAA unc=\\fileserver\vault\backup.json at commands.rs:12:3";
+        let sanitized = sanitize_crash_text(raw);
+        assert!(!sanitized.contains("Ab!9xYz1"));
+        assert!(!sanitized.contains("K9R2M"));
+        assert!(!sanitized.contains("XYZ123"));
+        assert!(!sanitized.contains("hunter2!"));
+        assert!(!sanitized.contains("tok987"));
+        assert!(!sanitized.contains("4321"));
+        assert!(!sanitized.contains("otpauth-migration://"));
+        assert!(!sanitized.contains("fileserver"));
+        assert!(sanitized.contains("commands.rs:12:3"));
+    }
+
+    #[test]
+    fn sanitize_crash_text_blocks_eq_colon_and_spaced_path_bypasses() {
+        let raw = concat!(
+            r"JBSWY3DPEHPK3PXP=482910 ",
+            r"path=C:\Users\alice\My Vault\vault.json ",
+            r"otp:482910 ",
+            r"steam:K9R2M ",
+            r"KEY:JBSWY3DPEHPK3PXP ",
+            r"PATH:D:\Secret\vault.json ",
+            r"master_password=hunter2 ",
+            r"vault_pin=1234 ",
+            r"otp_secret=s3cr3t ",
+            r"at commands.rs:123:45"
+        );
+        let sanitized = sanitize_crash_text(raw);
+        for forbidden in [
+            "JBSWY3DPEHPK3PXP",
+            "482910",
+            "alice",
+            "My Vault",
+            "vault.json",
+            "K9R2M",
+            "Secret",
+            "hunter2",
+            "1234",
+            "s3cr3t",
+        ] {
+            assert!(
+                !sanitized.contains(forbidden),
+                "leaked `{forbidden}` in `{sanitized}`"
+            );
+        }
+        assert!(sanitized.contains("commands.rs:123:45"));
     }
 
     #[test]

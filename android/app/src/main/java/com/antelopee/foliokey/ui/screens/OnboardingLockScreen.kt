@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,11 +57,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.util.JsonReader
+import android.util.JsonToken
 import com.antelopee.foliokey.ui.components.BrandLogo
+import com.antelopee.foliokey.ui.components.FolioDialog
 import com.antelopee.foliokey.ui.components.FolioSegmentedControl
 import com.antelopee.foliokey.ui.sheets.InlineImportErrorBanner
 import com.antelopee.foliokey.ui.theme.LocalFolioKeyColors
-import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
 
 @Composable
 fun OnboardingScreen(
@@ -93,6 +98,15 @@ fun OnboardingScreen(
     var aegisPassword by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
     var localAegisError by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            password = ""
+            confirmPassword = ""
+            aegisPassword = ""
+            showPassword = false
+        }
+    }
 
     val effectiveError = localError ?: authError
     val effectiveImportError = localAegisError ?: aegisImportError
@@ -398,19 +412,51 @@ fun LockScreen(
     quickUnlockReady: Boolean,
     isBusy: Boolean,
     authError: String?,
+    pendingSyncMetaRebuildPrompt: Boolean,
+    flagSecureEnabled: Boolean,
     onClearError: () -> Unit,
     onUnlockWithPassword: (String) -> Unit,
     onTriggerBiometric: () -> Unit,
+    onConfirmRebuildSyncMeta: () -> Unit,
+    onDismissRebuildSyncMeta: () -> Unit,
 ) {
     val fk = LocalFolioKeyColors.current
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var autoPrompted by rememberSaveable { mutableStateOf(false) }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            password = ""
+            showPassword = false
+        }
+    }
+
     LaunchedEffect(quickUnlockReady) {
         if (quickUnlockReady && !autoPrompted) {
             autoPrompted = true
             onTriggerBiometric()
+        }
+    }
+
+    if (pendingSyncMetaRebuildPrompt) {
+        FolioDialog(
+            title = "同步元数据已损坏",
+            flagSecureEnabled = flagSecureEnabled,
+            dismissOnBackPress = !isBusy,
+            dismissOnClickOutside = !isBusy,
+            onDismissRequest = onDismissRebuildSyncMeta,
+            confirmText = "归档并重建解锁",
+            confirmLoading = isBusy,
+            confirmLoadingText = "正在恢复…",
+            onConfirm = onConfirmRebuildSyncMeta,
+            dismissEnabled = !isBusy,
+        ) {
+            Text(
+                text = "主保险库数据完好，仅本地同步元数据文件（sync_meta.enc）损坏或校验失败。确认后将把损坏文件备份归档，并重新生成同步元数据以恢复解锁（可能需要与电脑端重新同步自定义排序与分组状态）。",
+                color = fk.textSecondary,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 
@@ -557,9 +603,50 @@ private fun evaluatePasswordStrength(password: String): PasswordStrength {
 }
 
 fun detectEncryptedAegisJson(bytes: ByteArray): Boolean = runCatching {
-    val root = JSONObject(String(bytes, Charsets.UTF_8))
-    val header = root.optJSONObject("header") ?: return false
-    val slots = header.optJSONArray("slots")
-    val db = root.opt("db")
-    slots != null && slots.length() > 0 && db is String
+    JsonReader(InputStreamReader(ByteArrayInputStream(bytes), Charsets.UTF_8)).use { reader ->
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) return false
+        var hasEncryptedSlots = false
+        var hasStringDb = false
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val key = reader.nextName()
+            when (key) {
+                "header" -> {
+                    if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            val headerKey = reader.nextName()
+                            if (headerKey == "slots" && reader.peek() == JsonToken.BEGIN_ARRAY) {
+                                reader.beginArray()
+                                if (reader.hasNext()) {
+                                    hasEncryptedSlots = true
+                                }
+                                while (reader.hasNext()) {
+                                    reader.skipValue()
+                                }
+                                reader.endArray()
+                            } else {
+                                reader.skipValue()
+                            }
+                        }
+                        reader.endObject()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                "db" -> {
+                    if (reader.peek() == JsonToken.STRING) {
+                        hasStringDb = true
+                    }
+                    reader.skipValue()
+                }
+                else -> reader.skipValue()
+            }
+            if (hasEncryptedSlots && hasStringDb) {
+                return true
+            }
+        }
+        reader.endObject()
+        hasEncryptedSlots && hasStringDb
+    }
 }.getOrDefault(false)

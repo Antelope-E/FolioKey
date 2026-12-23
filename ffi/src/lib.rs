@@ -12,24 +12,28 @@ pub mod storage;
 pub mod sync_client;
 pub mod types;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use foliokey_core::{
-    export_otpauth_uri, parse_group_path, parse_otpauth_uri, FolderNode, ImportConflictPolicy,
-    OtpInfo, OtpOutput, OtpSecret, PairingPayload, SyncMeta, VaultDb, VaultEntry, VaultSession,
-    DEFAULT_TOTP_PERIOD, STEAM_DIGITS, SYNC_KEY_LEN,
+    create_vault_key_material, export_otpauth_uri, group_path_depth, is_encrypted_aegis_vault,
+    normalize_group_path_lossless, parse_otpauth_uri, verify_password_against_key_material,
+    FolderNode, ImportConflictPolicy, OtpInfo, OtpOutput, OtpSecret, PairingPayload, SyncMeta,
+    VaultDb, VaultEntry, VaultKeyMaterial, VaultSession, DEFAULT_TOTP_PERIOD, MAX_FOLDER_DEPTH,
+    MAX_VAULT_JSON_BYTES, STEAM_DIGITS, SYNC_KEY_LEN,
 };
 use qrcode::{Color, QrCode};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::{
-    force_save_session, load_sync_meta_if_present, load_vault_db, persist_session_if_dirty,
-    vault_exists_in_dir,
+    archive_corrupt_sync_meta, backup_existing_vault, commit_rotated_credentials,
+    force_save_new_session, load_sync_meta_for_open, load_vault_db_with_key,
+    persist_session_if_dirty, rotate_backups_after_password_change, sweep_stale_tmp_files,
+    vault_exists_in_dir, write_sync_meta, PersistError,
 };
 use crate::sync_client::{execute_pairing, execute_sync_exchange, SignalConnection};
 pub use crate::types::{
@@ -41,12 +45,12 @@ pub use crate::types::{
 struct UnlockedState {
     session: VaultSession,
     data_dir: PathBuf,
-    password: Zeroizing<String>,
+    key_material: VaultKeyMaterial,
 }
 
 impl Drop for UnlockedState {
     fn drop(&mut self) {
-        self.password.zeroize();
+        self.key_material.zeroize();
     }
 }
 
@@ -55,17 +59,6 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
-    for i in 0..max_len {
-        let ab = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= ab ^ bb;
-    }
-    diff == 0
 }
 
 fn entry_to_ffi(entry: &VaultEntry, db: &VaultDb, meta: &SyncMeta) -> FfiVaultEntry {
@@ -85,10 +78,11 @@ fn entry_to_ffi(entry: &VaultEntry, db: &VaultDb, meta: &SyncMeta) -> FfiVaultEn
         }
     }
 
-    let otp_type = FfiOtpType::from_core_str(&entry.entry_type).unwrap_or(FfiOtpType::Totp);
+    let otp_type = FfiOtpType::from_core_str(&entry.entry_type);
     let default_digits = match otp_type {
         FfiOtpType::Steam => STEAM_DIGITS,
         FfiOtpType::Totp | FfiOtpType::Hotp => 6,
+        FfiOtpType::Other => 0,
     };
     let digits = if entry.info.digits > 0 {
         entry.info.digits
@@ -129,7 +123,7 @@ fn entry_to_ffi(entry: &VaultEntry, db: &VaultDb, meta: &SyncMeta) -> FfiVaultEn
 }
 
 fn snapshot_to_ffi(
-    snap: foliokey_core::EntryOtpSnapshot,
+    snap: &foliokey_core::EntryOtpSnapshot,
     entry: &VaultEntry,
 ) -> FfiOtpSnapshot {
     let default_digits = if entry.entry_type.eq_ignore_ascii_case("steam") {
@@ -143,19 +137,19 @@ fn snapshot_to_ffi(
         default_digits
     };
 
-    match snap.result {
+    match &snap.result {
         Ok(OtpOutput::Totp(totp)) => FfiOtpSnapshot {
-            uuid: snap.uuid,
-            code: Some(totp.code),
-            next_code: snap.next_code,
+            uuid: snap.uuid.clone(),
+            code: Some(totp.code.clone()),
+            next_code: snap.next_code.clone(),
             remaining_secs: totp.remaining_seconds,
             period: totp.period.min(u64::from(u32::MAX)) as u32,
             digits,
             error: None,
         },
         Ok(OtpOutput::Hotp { code, .. }) => FfiOtpSnapshot {
-            uuid: snap.uuid,
-            code: Some(code),
+            uuid: snap.uuid.clone(),
+            code: Some(code.clone()),
             next_code: None,
             remaining_secs: 0,
             period: 0,
@@ -163,7 +157,7 @@ fn snapshot_to_ffi(
             error: None,
         },
         Err(err_msg) => FfiOtpSnapshot {
-            uuid: snap.uuid,
+            uuid: snap.uuid.clone(),
             code: None,
             next_code: None,
             remaining_secs: 0,
@@ -173,18 +167,72 @@ fn snapshot_to_ffi(
                 .unwrap_or(0)
                 .min(u64::from(u32::MAX)) as u32,
             digits,
-            error: Some(err_msg),
+            error: Some(err_msg.clone()),
         },
     }
 }
 
-fn folder_node_to_ffi(node: &FolderNode) -> FfiFolderNode {
-    FfiFolderNode {
-        name: node.name.clone(),
-        full_path: node.full_path.clone(),
-        direct_count: node.entry_uuids.len() as u32,
-        total_count: node.unique_entry_count() as u32,
-        children: node.children.iter().map(folder_node_to_ffi).collect(),
+fn folder_node_to_ffi(root: &FolderNode) -> FfiFolderNode {
+    enum ConvertFrame<'a> {
+        Enter(&'a FolderNode),
+        Assemble {
+            name: String,
+            full_path: String,
+            direct_count: u32,
+            total_count: u32,
+            child_count: usize,
+        },
+    }
+
+    let mut stack: Vec<ConvertFrame<'_>> = vec![ConvertFrame::Enter(root)];
+    let mut results: Vec<FfiFolderNode> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            ConvertFrame::Enter(node) => {
+                stack.push(ConvertFrame::Assemble {
+                    name: node.name.clone(),
+                    full_path: node.full_path.clone(),
+                    direct_count: node.entry_uuids.len() as u32,
+                    total_count: node.unique_entry_count() as u32,
+                    child_count: node.children.len(),
+                });
+                for child in node.children.iter().rev() {
+                    stack.push(ConvertFrame::Enter(child));
+                }
+            }
+            ConvertFrame::Assemble {
+                name,
+                full_path,
+                direct_count,
+                total_count,
+                child_count,
+            } => {
+                let start = results.len().saturating_sub(child_count);
+                let children = results.split_off(start);
+                results.push(FfiFolderNode {
+                    name,
+                    full_path,
+                    direct_count,
+                    total_count,
+                    children,
+                });
+            }
+        }
+    }
+
+    results.pop().unwrap_or_else(|| FfiFolderNode {
+        name: root.name.clone(),
+        full_path: root.full_path.clone(),
+        direct_count: root.entry_uuids.len() as u32,
+        total_count: root.unique_entry_count() as u32,
+        children: Vec::new(),
+    })
+}
+
+fn persist_err_to_ffi(err: PersistError) -> FfiError {
+    match err {
+        PersistError::Recoverable(inner) | PersistError::CriticalRollbackFailed(inner) => inner,
     }
 }
 
@@ -195,10 +243,21 @@ fn resolve_group_uuids(
 ) -> Result<Vec<String>, FfiError> {
     let mut group_uuids = Vec::new();
     for raw_path in group_paths {
-        if parse_group_path(raw_path).is_empty() {
+        let lossless = normalize_group_path_lossless(raw_path);
+        if lossless.is_empty() {
             continue;
         }
-        let group_uuid = session.ensure_group_path(raw_path, now)?;
+        // Preserve references to pre-existing historical groups (even deeper than MAX_FOLDER_DEPTH).
+        let group_uuid = if let Some(existing) = session
+            .db()
+            .groups
+            .iter()
+            .find(|g| normalize_group_path_lossless(&g.name) == lossless)
+        {
+            existing.uuid.clone()
+        } else {
+            session.ensure_group_path(raw_path, now)?
+        };
         if !group_uuids.contains(&group_uuid) {
             group_uuids.push(group_uuid);
         }
@@ -208,11 +267,34 @@ fn resolve_group_uuids(
 
 fn build_vault_entry_from_input(
     uuid: String,
-    input: FfiEntryInput,
+    input: &FfiEntryInput,
     existing: Option<&VaultEntry>,
     group_uuids: Vec<String>,
 ) -> Result<VaultEntry, FfiError> {
-    let secret = match input.secret {
+    // Non-standard OTP types (e.g. yandex, motp): preserve entry_type, info, icon, and extra verbatim.
+    if let Some(prev) = existing {
+        if FfiOtpType::from_core_str(&prev.entry_type) == FfiOtpType::Other {
+            return Ok(VaultEntry {
+                entry_type: prev.entry_type.clone(),
+                uuid,
+                name: input.name.clone(),
+                issuer: input.issuer.clone(),
+                note: input.note.clone(),
+                favorite: input.favorite,
+                icon: prev.icon.clone(),
+                icon_mime: prev.icon_mime.clone(),
+                info: prev.info.clone(),
+                groups: group_uuids,
+                extra: prev.extra.clone(),
+            });
+        }
+    }
+
+    let core_type = input.otp_type.as_core_str().ok_or_else(|| FfiError::InvalidInput {
+        detail: "cannot create or convert a standard entry using FfiOtpType::Other".to_owned(),
+    })?;
+
+    let secret = match input.secret.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -249,33 +331,35 @@ fn build_vault_entry_from_input(
     let (digits, period, counter) = match input.otp_type {
         FfiOtpType::Totp => {
             let d = input.digits.unwrap_or(6);
-            let p = input
-                .period
-                .unwrap_or(DEFAULT_TOTP_PERIOD as u32);
+            let p = input.period.unwrap_or(DEFAULT_TOTP_PERIOD as u32);
             (d, Some(u64::from(p)), None)
         }
         FfiOtpType::Hotp => {
             let d = input.digits.unwrap_or(6);
-            let c = input.counter.unwrap_or_else(|| {
-                existing.and_then(|prev| prev.info.counter).unwrap_or(0)
-            });
+            let c = input
+                .counter
+                .unwrap_or_else(|| existing.and_then(|prev| prev.info.counter).unwrap_or(0));
             (d, None, Some(c))
         }
         FfiOtpType::Steam => {
             let d = input.digits.unwrap_or(STEAM_DIGITS);
-            let p = input
-                .period
-                .unwrap_or(DEFAULT_TOTP_PERIOD as u32);
+            let p = input.period.unwrap_or(DEFAULT_TOTP_PERIOD as u32);
             (d, Some(u64::from(p)), None)
+        }
+        FfiOtpType::Other => {
+            return Err(FfiError::InvalidInput {
+                detail: "cannot create or convert a standard entry using FfiOtpType::Other"
+                    .to_owned(),
+            });
         }
     };
 
     Ok(VaultEntry {
-        entry_type: input.otp_type.as_core_str().to_owned(),
+        entry_type: core_type.to_owned(),
         uuid,
-        name: input.name,
-        issuer: input.issuer,
-        note: input.note,
+        name: input.name.clone(),
+        issuer: input.issuer.clone(),
+        note: input.note.clone(),
         favorite: input.favorite,
         icon: existing.and_then(|prev| prev.icon.clone()),
         icon_mime: existing.and_then(|prev| prev.icon_mime.clone()),
@@ -288,12 +372,12 @@ fn build_vault_entry_from_input(
             pin: existing.and_then(|prev| prev.info.pin.clone()),
             extra: existing
                 .map(|prev| prev.info.extra.clone())
-                .unwrap_or_else(BTreeMap::new),
+                .unwrap_or_default(),
         },
         groups: group_uuids,
         extra: existing
             .map(|prev| prev.extra.clone())
-            .unwrap_or_else(BTreeMap::new),
+            .unwrap_or_default(),
     })
 }
 
@@ -304,15 +388,33 @@ pub struct FolioKeySession {
 }
 
 impl FolioKeySession {
-    fn with_unlocked<F, R>(&self, f: F) -> Result<R, FfiError>
+    /// Executes a transactional copy-on-write mutation against a cloned [`VaultSession`].
+    ///
+    /// On recoverable write failure, the clone is dropped and zeroized while the live session
+    /// stays clean. On fatal rollback failure, the live session is force-locked and zeroized.
+    fn with_unlocked_tx<F, R>(&self, f: F) -> Result<R, FfiError>
     where
-        F: FnOnce(&mut UnlockedState) -> Result<R, FfiError>,
+        F: FnOnce(&mut VaultSession) -> Result<R, FfiError>,
     {
         let mut guard = self.state.lock().map_err(|_| FfiError::InternalError {
             detail: "session lock poisoned".to_owned(),
         })?;
         let unlocked = guard.as_mut().ok_or(FfiError::VaultLocked)?;
-        f(unlocked)
+        let mut tx_session = unlocked.session.clone_for_tx();
+        let outcome = f(&mut tx_session)?;
+
+        match persist_session_if_dirty(&unlocked.data_dir, &mut tx_session, &unlocked.key_material)
+        {
+            Ok(()) => {
+                unlocked.session = tx_session;
+                Ok(outcome)
+            }
+            Err(PersistError::Recoverable(err)) => Err(err),
+            Err(PersistError::CriticalRollbackFailed(err)) => {
+                let _ = guard.take();
+                Err(err)
+            }
+        }
     }
 
     fn with_unlocked_read<F, R>(&self, f: F) -> Result<R, FfiError>
@@ -361,19 +463,23 @@ impl FolioKeySession {
         }
 
         fs::create_dir_all(&dir_path)?;
+        let key_material = create_vault_key_material(&*password)?;
+        drop(password);
+
         let mut session = VaultSession::new_empty(device_id);
-        force_save_session(&dir_path, &mut session, &password)?;
+        force_save_new_session(&dir_path, &mut session, &key_material)
+            .map_err(persist_err_to_ffi)?;
 
         Ok(Arc::new(Self {
             state: Mutex::new(Some(UnlockedState {
                 session,
                 data_dir: dir_path,
-                password,
+                key_material,
             })),
         }))
     }
 
-    /// Decrypts and opens an existing vault in `data_dir`.
+    /// Decrypts and opens an existing encrypted vault in `data_dir`.
     #[uniffi::constructor]
     pub fn open_vault(
         data_dir: String,
@@ -386,6 +492,11 @@ impl FolioKeySession {
                 detail: "data_dir must not be empty".to_owned(),
             });
         }
+        if password.is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "password must not be empty".to_owned(),
+            });
+        }
         if device_id.trim().is_empty() {
             return Err(FfiError::InvalidInput {
                 detail: "device_id must not be empty".to_owned(),
@@ -393,36 +504,104 @@ impl FolioKeySession {
         }
 
         let dir_path = PathBuf::from(&data_dir);
-        let db = load_vault_db(&dir_path, &password)?;
-        let existing_meta = load_sync_meta_if_present(&dir_path, &password);
+        let (db, key_material) = load_vault_db_with_key(&dir_path, &password)?;
+        let _ = sweep_stale_tmp_files(&dir_path);
+        let (existing_meta, needs_v2_upgrade) =
+            load_sync_meta_for_open(&dir_path, key_material.master_key(), &password)?;
+        // Immediately wipe the input password now that MasterKey and any legacy v1 migration are done.
+        drop(password);
+
         let mut session = VaultSession::open(db, existing_meta, device_id, now_unix_secs());
-        persist_session_if_dirty(&dir_path, &mut session, &password)?;
+        let meta_already_dirty = session.is_meta_dirty();
+        persist_session_if_dirty(&dir_path, &mut session, &key_material)
+            .map_err(persist_err_to_ffi)?;
+        if needs_v2_upgrade && !meta_already_dirty {
+            write_sync_meta(&dir_path, session.sync_meta(), key_material.master_key())?;
+        }
 
         Ok(Arc::new(Self {
             state: Mutex::new(Some(UnlockedState {
                 session,
                 data_dir: dir_path,
-                password,
+                key_material,
             })),
         }))
     }
 
-    /// Locks the vault and immediately zeroizes all in-memory secrets, entries, and passwords.
-    pub fn lock(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            let _ = guard.take();
+    /// Opens an encrypted vault after verifying the master password, archives a corrupted
+    /// `sync_meta.enc` to `sync_meta.enc.corrupt.<unix_ms>`, and rebuilds a fresh `FKSM\x02`
+    /// sidecar. If the password is wrong, no file on disk is touched.
+    #[uniffi::constructor]
+    pub fn open_vault_rebuild_sync_meta(
+        data_dir: String,
+        password: String,
+        device_id: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let password = Zeroizing::new(password);
+        if data_dir.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "data_dir must not be empty".to_owned(),
+            });
         }
+        if password.is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "password must not be empty".to_owned(),
+            });
+        }
+        if device_id.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "device_id must not be empty".to_owned(),
+            });
+        }
+
+        let dir_path = PathBuf::from(&data_dir);
+        let (db, key_material) = load_vault_db_with_key(&dir_path, &password)?;
+        drop(password);
+
+        let _ = sweep_stale_tmp_files(&dir_path);
+        let _ = archive_corrupt_sync_meta(&dir_path)?;
+
+        let mut session = VaultSession::open(db, None, device_id, now_unix_secs());
+        if session.is_vault_dirty() {
+            backup_existing_vault(&dir_path)?;
+            let _ = commit_rotated_credentials(&dir_path, &mut session, &key_material)
+                .map_err(persist_err_to_ffi)?;
+        } else {
+            write_sync_meta(&dir_path, session.sync_meta(), key_material.master_key())?;
+            session.mark_meta_saved();
+        }
+
+        Ok(Arc::new(Self {
+            state: Mutex::new(Some(UnlockedState {
+                session,
+                data_dir: dir_path,
+                key_material,
+            })),
+        }))
+    }
+
+    /// Locks the vault and immediately zeroizes all in-memory secrets, entries, and key material,
+    /// even if the internal mutex was previously poisoned.
+    pub fn lock(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = guard.take();
     }
 
     /// Returns `true` if the vault session has been locked.
     pub fn is_locked(&self) -> bool {
-        self.state
-            .lock()
-            .map(|guard| guard.is_none())
-            .unwrap_or(true)
+        let guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_none()
     }
 
-    /// Changes the vault master password and atomically re-encrypts `vault.aegis.json` and `sync_meta.enc`.
+    /// Changes the vault master password and atomically re-encrypts `vault.aegis.json` and
+    /// `sync_meta.enc` with rollback safety, committing in-memory credentials before rotating
+    /// managed backups.
     pub fn change_password(
         &self,
         current_password: String,
@@ -430,20 +609,43 @@ impl FolioKeySession {
     ) -> Result<(), FfiError> {
         let current_password = Zeroizing::new(current_password);
         let new_password = Zeroizing::new(new_password);
+        if current_password.is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "current_password must not be empty".to_owned(),
+            });
+        }
         if new_password.is_empty() {
             return Err(FfiError::InvalidInput {
                 detail: "new_password must not be empty".to_owned(),
             });
         }
 
-        self.with_unlocked(|unlocked| {
-            if !constant_time_eq_bytes(current_password.as_bytes(), unlocked.password.as_bytes()) {
-                return Err(FfiError::InvalidPassword);
+        let mut guard = self.state.lock().map_err(|_| FfiError::InternalError {
+            detail: "session lock poisoned".to_owned(),
+        })?;
+        let unlocked = guard.as_mut().ok_or(FfiError::VaultLocked)?;
+
+        verify_password_against_key_material(&unlocked.key_material, &*current_password)?;
+        drop(current_password);
+
+        let new_key_material = create_vault_key_material(&*new_password)?;
+        drop(new_password);
+
+        let mut tx_session = unlocked.session.clone_for_tx();
+        match commit_rotated_credentials(&unlocked.data_dir, &mut tx_session, &new_key_material) {
+            Ok(new_vault_bytes) => {
+                // Commit in memory immediately once both live files are atomically switched.
+                unlocked.key_material = new_key_material;
+                unlocked.session = tx_session;
+                let _ = rotate_backups_after_password_change(&unlocked.data_dir, &new_vault_bytes);
+                Ok(())
             }
-            force_save_session(&unlocked.data_dir, &mut unlocked.session, &new_password)?;
-            unlocked.password = new_password;
-            Ok(())
-        })
+            Err(PersistError::Recoverable(err)) => Err(err),
+            Err(PersistError::CriticalRollbackFailed(err)) => {
+                let _ = guard.take();
+                Err(err)
+            }
+        }
     }
 
     /// Lists all entries in the vault without exposing plaintext `secret` material.
@@ -465,7 +667,7 @@ impl FolioKeySession {
             let db = unlocked.session.db();
             let snapshots = unlocked.session.generate_all_otps(unix_ts);
             let mut out = Vec::with_capacity(snapshots.len());
-            for (snap, entry) in snapshots.into_iter().zip(db.entries.iter()) {
+            for (snap, entry) in snapshots.iter().zip(db.entries.iter()) {
                 out.push(snapshot_to_ffi(snap, entry));
             }
             Ok(out)
@@ -485,7 +687,7 @@ impl FolioKeySession {
                     detail: format!("entry not found: {uuid}"),
                 })?;
             let snap = unlocked.session.generate_entry_otp(&uuid, unix_ts)?;
-            Ok(snapshot_to_ffi(snap, entry))
+            Ok(snapshot_to_ffi(&snap, entry))
         })
     }
 
@@ -523,10 +725,8 @@ impl FolioKeySession {
 
     /// Updates the synchronized entry UUID ordering list and persists only `sync_meta.enc`.
     pub fn set_entry_order(&self, items: Vec<String>, now_unix: u64) -> Result<(), FfiError> {
-        self.with_unlocked(|unlocked| {
-            if unlocked.session.set_entry_order(items, now_unix) {
-                persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
-            }
+        self.with_unlocked_tx(|session| {
+            let _ = session.set_entry_order(items, now_unix);
             Ok(())
         })
     }
@@ -538,29 +738,24 @@ impl FolioKeySession {
         items: Vec<String>,
         now_unix: u64,
     ) -> Result<(), FfiError> {
-        self.with_unlocked(|unlocked| {
-            if unlocked
-                .session
-                .set_folder_order(parent_path, items, now_unix)
-            {
-                persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
-            }
+        self.with_unlocked_tx(|session| {
+            let _ = session.set_folder_order(parent_path, items, now_unix);
             Ok(())
         })
     }
 
     /// Adds a new OTP entry, persists atomically, and returns the redacted [`FfiVaultEntry`].
     pub fn add_entry(&self, input: FfiEntryInput) -> Result<FfiVaultEntry, FfiError> {
-        self.with_unlocked(|unlocked| {
+        let input = Zeroizing::new(input);
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
             let new_uuid = Uuid::new_v4().to_string();
-            let group_uuids = resolve_group_uuids(&mut unlocked.session, &input.groups, now)?;
-            let entry = build_vault_entry_from_input(new_uuid, input, None, group_uuids)?;
-            let saved_uuid = unlocked.session.upsert_entry(entry, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let group_uuids = resolve_group_uuids(session, &input.groups, now)?;
+            let entry = build_vault_entry_from_input(new_uuid, &input, None, group_uuids)?;
+            let saved_uuid = session.upsert_entry(entry, now)?;
 
-            let db = unlocked.session.db();
-            let meta = unlocked.session.sync_meta();
+            let db = session.db();
+            let meta = session.sync_meta();
             let stored = db
                 .entries
                 .iter()
@@ -572,18 +767,19 @@ impl FolioKeySession {
         })
     }
 
-    /// Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty.
+    /// Updates an existing OTP entry by UUID, preserving existing secret if `input.secret` is empty
+    /// and preserving non-standard OTP payloads verbatim.
     pub fn update_entry(&self, uuid: String, input: FfiEntryInput) -> Result<FfiVaultEntry, FfiError> {
-        self.with_unlocked(|unlocked| {
-            let existing = unlocked.session.get_entry_detail(&uuid)?;
+        let input = Zeroizing::new(input);
+        self.with_unlocked_tx(|session| {
+            let existing = session.get_entry_detail(&uuid)?;
             let now = now_unix_secs();
-            let group_uuids = resolve_group_uuids(&mut unlocked.session, &input.groups, now)?;
-            let entry = build_vault_entry_from_input(uuid, input, Some(&existing), group_uuids)?;
-            let saved_uuid = unlocked.session.upsert_entry(entry, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let group_uuids = resolve_group_uuids(session, &input.groups, now)?;
+            let entry = build_vault_entry_from_input(uuid, &input, Some(&existing), group_uuids)?;
+            let saved_uuid = session.upsert_entry(entry, now)?;
 
-            let db = unlocked.session.db();
-            let meta = unlocked.session.sync_meta();
+            let db = session.db();
+            let meta = session.sync_meta();
             let stored = db
                 .entries
                 .iter()
@@ -597,34 +793,30 @@ impl FolioKeySession {
 
     /// Deletes an entry by UUID, records a sync tombstone, and persists atomically.
     pub fn delete_entry(&self, uuid: String) -> Result<(), FfiError> {
-        self.with_unlocked(|unlocked| {
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
-            let _ = unlocked.session.delete_entry(&uuid, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let _ = session.delete_entry(&uuid, now)?;
             Ok(())
         })
     }
 
     /// Toggles the `favorite` flag on an entry and persists atomically.
     pub fn toggle_favorite(&self, uuid: String) -> Result<bool, FfiError> {
-        self.with_unlocked(|unlocked| {
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
-            let mut entry = unlocked.session.get_entry_detail(&uuid)?;
+            let mut entry = session.get_entry_detail(&uuid)?;
             entry.favorite = !entry.favorite;
             let next_fav = entry.favorite;
-            let _ = unlocked.session.upsert_entry(entry, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let _ = session.upsert_entry(entry, now)?;
             Ok(next_fav)
         })
     }
 
     /// Advances an HOTP entry's counter by 1, persists atomically, and returns the new counter.
     pub fn increment_hotp(&self, uuid: String) -> Result<u64, FfiError> {
-        self.with_unlocked(|unlocked| {
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
-            let next = unlocked.session.advance_hotp_counter(&uuid, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
-            Ok(next)
+            Ok(session.advance_hotp_counter(&uuid, now)?)
         })
     }
 
@@ -634,18 +826,21 @@ impl FolioKeySession {
         uri: String,
         groups: Vec<String>,
     ) -> Result<FfiVaultEntry, FfiError> {
-        self.with_unlocked(|unlocked| {
+        let uri = Zeroizing::new(uri);
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
             let mut entry = parse_otpauth_uri(&uri)?;
-            let _ = FfiOtpType::from_core_str(&entry.entry_type)?;
-            let group_uuids = resolve_group_uuids(&mut unlocked.session, &groups, now)?;
+            if FfiOtpType::from_core_str(&entry.entry_type) == FfiOtpType::Other {
+                return Err(FfiError::InvalidInput {
+                    detail: "unsupported otp type in otpauth uri".to_owned(),
+                });
+            }
+            let group_uuids = resolve_group_uuids(session, &groups, now)?;
             entry.groups = group_uuids;
 
-            let saved_uuid = unlocked.session.upsert_entry(entry, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
-
-            let db = unlocked.session.db();
-            let meta = unlocked.session.sync_meta();
+            let saved_uuid = session.upsert_entry(entry, now)?;
+            let db = session.db();
+            let meta = session.sync_meta();
             let stored = db
                 .entries
                 .iter()
@@ -659,12 +854,9 @@ impl FolioKeySession {
 
     /// Cascade-renames a virtual folder prefix along `/` segment boundaries and persists atomically.
     pub fn rename_folder(&self, old_prefix: String, new_prefix: String) -> Result<u32, FfiError> {
-        self.with_unlocked(|unlocked| {
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
-            let renamed = unlocked
-                .session
-                .rename_folder_prefix(&old_prefix, &new_prefix, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let renamed = session.rename_folder_prefix(&old_prefix, &new_prefix, now)?;
             Ok(renamed as u32)
         })
     }
@@ -675,25 +867,28 @@ impl FolioKeySession {
         prefix: String,
         mode: FfiDeleteFolderMode,
     ) -> Result<u32, FfiError> {
-        self.with_unlocked(|unlocked| {
-            let now = now_unix_secs();
-            let segments = parse_group_path(&prefix);
-            if segments.is_empty() {
-                return Err(FfiError::InvalidInput {
-                    detail: "folder path must not be empty".to_owned(),
-                });
-            }
-            let norm_prefix = segments.join("/");
+        if group_path_depth(&prefix) > MAX_FOLDER_DEPTH {
+            return Err(FfiError::InvalidInput {
+                detail: format!("folder path exceeds maximum depth of {MAX_FOLDER_DEPTH}"),
+            });
+        }
+        let norm_prefix = normalize_group_path_lossless(&prefix);
+        if norm_prefix.is_empty() {
+            return Err(FfiError::InvalidInput {
+                detail: "folder path must not be empty".to_owned(),
+            });
+        }
 
+        self.with_unlocked_tx(|session| {
+            let now = now_unix_secs();
             if mode == FfiDeleteFolderMode::DeleteEntries {
                 let child_prefix = format!("{norm_prefix}/");
-                let matched_group_uuids: HashSet<String> = unlocked
-                    .session
+                let matched_group_uuids: HashSet<String> = session
                     .db()
                     .groups
                     .iter()
                     .filter_map(|group| {
-                        let g_norm = parse_group_path(&group.name).join("/");
+                        let g_norm = normalize_group_path_lossless(&group.name);
                         if g_norm == norm_prefix || g_norm.starts_with(&child_prefix) {
                             Some(group.uuid.clone())
                         } else {
@@ -708,8 +903,7 @@ impl FolioKeySession {
                     });
                 }
 
-                let entry_uuids: Vec<String> = unlocked
-                    .session
+                let entry_uuids: Vec<String> = session
                     .db()
                     .entries
                     .iter()
@@ -723,12 +917,11 @@ impl FolioKeySession {
                     .collect();
 
                 for entry_uuid in entry_uuids {
-                    let _ = unlocked.session.delete_entry(&entry_uuid, now)?;
+                    let _ = session.delete_entry(&entry_uuid, now)?;
                 }
             }
 
-            let deleted_groups = unlocked.session.delete_folder_prefix(&norm_prefix, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let deleted_groups = session.delete_folder_prefix(&norm_prefix, now)?;
             Ok(deleted_groups as u32)
         })
     }
@@ -763,20 +956,45 @@ impl FolioKeySession {
         import_password: Option<String>,
         overwrite_existing: bool,
     ) -> Result<FfiImportSummary, FfiError> {
-        let import_pw = Zeroizing::new(import_password.unwrap_or_default());
+        let raw_json_bytes = Zeroizing::new(raw_json_bytes);
+        let import_password = import_password.map(Zeroizing::new);
+        if raw_json_bytes.len() > MAX_VAULT_JSON_BYTES {
+            return Err(FfiError::InvalidInput {
+                detail: format!(
+                    "import vault file exceeds maximum allowed size of {MAX_VAULT_JSON_BYTES} bytes"
+                ),
+            });
+        }
+
+        let is_encrypted = is_encrypted_aegis_vault(&raw_json_bytes)?;
+        let import_pw = if is_encrypted {
+            match import_password {
+                Some(pw) if !pw.is_empty() => pw,
+                _ => {
+                    return Err(FfiError::InvalidInput {
+                        detail: "password is required to import an encrypted Aegis vault"
+                            .to_owned(),
+                    });
+                }
+            }
+        } else {
+            if import_password.as_ref().is_some_and(|pw| !pw.is_empty()) {
+                return Err(FfiError::InvalidInput {
+                    detail: "plaintext Aegis vault does not accept an import password".to_owned(),
+                });
+            }
+            Zeroizing::new(String::new())
+        };
+
         let policy = if overwrite_existing {
             ImportConflictPolicy::OverwriteExisting
         } else {
             ImportConflictPolicy::SkipExisting
         };
 
-        self.with_unlocked(|unlocked| {
+        self.with_unlocked_tx(|session| {
             let now = now_unix_secs();
-            let summary =
-                unlocked
-                    .session
-                    .import_aegis_vault(&raw_json_bytes, &*import_pw, policy, now)?;
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
+            let summary = session.import_aegis_vault(&raw_json_bytes, &*import_pw, policy, now)?;
             Ok(FfiImportSummary {
                 imported: summary.added as u32,
                 updated: summary.updated as u32,
@@ -836,14 +1054,8 @@ impl FolioKeySession {
         )?;
         drop(local_envelope_bytes);
 
-        let report = self.with_unlocked(|unlocked| {
-            let merge_report = unlocked.session.apply_remote_sync(
-                remote_env.db(),
-                remote_env.meta(),
-                now_unix,
-            );
-            persist_session_if_dirty(&unlocked.data_dir, &mut unlocked.session, &unlocked.password)?;
-            Ok(merge_report)
+        let report = self.with_unlocked_tx(|session| {
+            Ok(session.apply_remote_sync(remote_env.db(), remote_env.meta(), now_unix))
         })?;
 
         conn.send_ack()?;
@@ -932,6 +1144,7 @@ pub fn vault_exists(data_dir: String) -> bool {
 /// Parses and validates a `foliokey-pair://` QR URI without exposing the raw `pair_token`.
 #[uniffi::export]
 pub fn parse_pairing_uri(uri: String, now_unix: u64) -> Result<FfiPairingInfo, FfiError> {
+    let uri = Zeroizing::new(uri);
     let payload = PairingPayload::from_uri(&uri)?;
     if payload.is_expired(now_unix) {
         return Err(FfiError::PairingExpired);
@@ -954,14 +1167,21 @@ pub fn pair_with_desktop(
     client_device_name: String,
     now_unix: u64,
 ) -> Result<FfiPairedPeerResult, FfiError> {
+    let uri = Zeroizing::new(uri);
     execute_pairing(&uri, &client_device_id, &client_device_name, now_unix)
 }
 
 /// Parses an `otpauth://` URI into an [`FfiEntryInput`] preview for Android confirmation UI.
 #[uniffi::export]
 pub fn parse_otpauth_uri_preview(uri: String) -> Result<FfiEntryInput, FfiError> {
+    let uri = Zeroizing::new(uri);
     let entry = parse_otpauth_uri(&uri)?;
-    let otp_type = FfiOtpType::from_core_str(&entry.entry_type)?;
+    let otp_type = FfiOtpType::from_core_str(&entry.entry_type);
+    if otp_type == FfiOtpType::Other {
+        return Err(FfiError::InvalidInput {
+            detail: "unsupported otp type in otpauth uri".to_owned(),
+        });
+    }
     let algo = if entry.info.algo.trim().is_empty() {
         "SHA1".to_owned()
     } else {
@@ -984,4 +1204,42 @@ pub fn parse_otpauth_uri_preview(uri: String) -> Result<FfiEntryInput, FfiError>
         counter: entry.info.counter,
         algorithm: Some(algo),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_clears_unlocked_state_even_when_mutex_is_poisoned() {
+        let key_material = match create_vault_key_material("PoisonTest!1") {
+            Ok(km) => km,
+            Err(_) => return,
+        };
+        let session = Arc::new(FolioKeySession {
+            state: Mutex::new(Some(UnlockedState {
+                session: VaultSession::new_empty("poison-dev"),
+                data_dir: PathBuf::from("."),
+                key_material,
+            })),
+        });
+
+        let cloned = Arc::clone(&session);
+        let handle = std::thread::spawn(move || {
+            if let Ok(_guard) = cloned.state.lock() {
+                std::panic::resume_unwind(Box::new("simulated mutex poison"));
+            }
+        });
+        assert!(handle.join().is_err());
+        assert!(session.state.is_poisoned());
+        assert!(!session.is_locked());
+
+        session.lock();
+        assert!(session.is_locked());
+        let cleared = match session.state.lock() {
+            Ok(g) => g.is_none(),
+            Err(p) => p.into_inner().is_none(),
+        };
+        assert!(cleared);
+    }
 }

@@ -4,7 +4,7 @@ members = ["core", "ffi", "desktop/src-tauri"]
 default-members = ["core"]
 
 [workspace.package]
-version = "0.4.0"
+version = "1.0.0"
 license = "GPL-3.0-only"
 authors = ["Antelope-E"]
 repository = "https://github.com/Antelope-E/FolioKey"
@@ -24,4 +24,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.sha2]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3

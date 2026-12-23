@@ -1296,7 +1296,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "foliokey-core"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1310,7 +1310,6 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "url",
  "uuid",
  "x25519-dalek",
  "zeroize",
@@ -1318,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "foliokey-desktop"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "foliokey-core",
@@ -1341,8 +1340,9 @@ dependencies = [
 
 [[package]]
 name = "foliokey-ffi"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
  "foliokey-core",
  "qrcode",

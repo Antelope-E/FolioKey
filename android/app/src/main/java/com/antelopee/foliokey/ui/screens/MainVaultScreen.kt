@@ -1091,7 +1091,7 @@ fun MainVaultScreen(
                                     isDragging = isDragging,
                                     dragOffsetXProvider = dragOffsetXProvider,
                                     dragOffsetYProvider = dragOffsetYProvider,
-                                    currentSec = if (entry.otpType == FfiOtpType.HOTP) 0L else currentSec.longValue,
+                                    currentSec = if (entry.otpType == FfiOtpType.HOTP || entry.otpType == FfiOtpType.OTHER) 0L else currentSec.longValue,
                                     frameTimeMsProvider = frameTimeProvider,
                                     onCardClick = itemOnCardClick,
                                     onCopyNextCode = itemOnCopyNextCode,

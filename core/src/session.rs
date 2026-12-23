@@ -2,24 +2,28 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::crypto::{decrypt_aegis_vault, deduplicate_entry_uuids, encrypt_aegis_vault};
+use crate::crypto::{
+    decrypt_aegis_vault, deduplicate_entry_uuids, deduplicate_group_uuids, encrypt_aegis_vault,
+    normalize_vault_db,
+};
 use crate::error::{CoreError, Result};
 use crate::folder::{
     build_folder_tree, build_folder_tree_with_options, FolderTree, FolderTreeOptions,
 };
-use crate::model::{VaultDb, VaultEntry};
+use crate::model::{VaultDb, VaultEntry, AEGIS_DB_VERSION};
 use crate::ops::{
     advance_hotp_counter, delete_entry, delete_folder_prefix, ensure_group_path, merge_vault_db,
     rename_folder_prefix, upsert_entry, ImportConflictPolicy, ImportSummary,
 };
 use crate::otp::{generate_otp_for_entry, OtpOutput};
 use crate::sync::{
-    bootstrap_sync_meta, derive_valid_folder_children, merge_sync_state, normalize_parent_path,
-    record_entry_delete, record_entry_upsert, record_group_upsert, sanitize_folder_bucket_items,
-    sanitize_order_items, sync_meta_after_bulk_change, OrderedListSyncState, SyncMergeReport,
-    SyncMeta, MAX_FOLDER_ORDER_BUCKETS, MAX_ORDER_ITEMS,
+    bootstrap_sync_meta, derive_valid_folder_children, merge_sync_state, monotonic_local_ts,
+    normalize_parent_path, prune_tombstones, record_entry_delete, record_entry_upsert,
+    record_group_upsert, sanitize_folder_bucket_items, sanitize_order_items,
+    sync_meta_after_bulk_change, OrderedListSyncState, SyncMergeReport, SyncMeta,
+    DEFAULT_TOMBSTONE_RETENTION_SECS, MAX_FOLDER_ORDER_BUCKETS,
 };
 use crate::sync_protocol::{SyncSnapshotEnvelope, SYNC_PROTOCOL_VERSION};
 
@@ -62,7 +66,7 @@ impl From<&VaultEntry> for EntrySummary {
 }
 
 /// Per-entry OTP generation snapshot allowing single-entry degradation without failing the vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryOtpSnapshot {
     pub uuid: String,
     pub result: std::result::Result<OtpOutput, String>,
@@ -70,13 +74,42 @@ pub struct EntryOtpSnapshot {
     pub next_code: Option<String>,
 }
 
+impl fmt::Debug for EntryOtpSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryOtpSnapshot")
+            .field("uuid", &self.uuid)
+            .field("result", &self.result)
+            .field("next_code", &self.next_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Zeroize for EntryOtpSnapshot {
+    fn zeroize(&mut self) {
+        self.uuid.zeroize();
+        match &mut self.result {
+            Ok(otp) => otp.zeroize(),
+            Err(err) => err.zeroize(),
+        }
+        self.next_code.zeroize();
+    }
+}
+
+impl Drop for EntryOtpSnapshot {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for EntryOtpSnapshot {}
+
 fn build_otp_snapshot(entry: &VaultEntry, unix_ts: u64) -> EntryOtpSnapshot {
     let current = generate_otp_for_entry(entry, unix_ts);
     let next_code = match &current {
         Ok(OtpOutput::Totp(totp)) => {
             let next_ts = unix_ts.saturating_add(totp.period);
             match generate_otp_for_entry(entry, next_ts) {
-                Ok(OtpOutput::Totp(next_totp)) => Some(next_totp.code),
+                Ok(OtpOutput::Totp(next_totp)) => Some(next_totp.code.clone()),
                 _ => None,
             }
         }
@@ -119,15 +152,7 @@ impl Drop for VaultSession {
 impl VaultSession {
     fn clear_sensitive_state(&mut self) {
         self.db.zeroize();
-        self.db.entries.clear();
-        self.db.groups.clear();
-        self.db.extra.clear();
-        self.meta.entries.clear();
-        self.meta.groups.clear();
-        self.meta.tombstones.clear();
-        self.meta.entry_order = None;
-        self.meta.folder_orders.clear();
-        self.meta.device_id.zeroize();
+        self.meta.zeroize();
         self.device_id.zeroize();
         self.vault_dirty = false;
         self.meta_dirty = false;
@@ -159,8 +184,9 @@ impl VaultSession {
         now_unix: u64,
     ) -> Self {
         let device_id = device_id.into();
+        let groups_reassigned = deduplicate_group_uuids(&mut db);
         let uuids_reassigned = deduplicate_entry_uuids(&mut db);
-        let (sync_meta, meta_dirty) = match meta {
+        let (mut sync_meta, mut meta_dirty) = match meta {
             Some(mut existing) => {
                 existing.device_id = device_id.clone();
                 let changed = sync_meta_after_bulk_change(&db, &mut existing, now_unix);
@@ -172,12 +198,28 @@ impl VaultSession {
                 (bootstrapped, has_items)
             }
         };
+        if prune_tombstones(&mut sync_meta, now_unix, DEFAULT_TOMBSTONE_RETENTION_SECS) > 0 {
+            meta_dirty = true;
+        }
         Self {
             db,
             meta: sync_meta,
-            vault_dirty: uuids_reassigned,
+            vault_dirty: groups_reassigned || uuids_reassigned,
             meta_dirty,
             device_id,
+        }
+    }
+
+    /// Creates an isolated copy-on-write snapshot for transactional mutations.
+    ///
+    /// Dropping the returned clone without committing automatically zeroizes all cloned secrets.
+    pub fn clone_for_tx(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            meta: self.meta.clone(),
+            vault_dirty: self.vault_dirty,
+            meta_dirty: self.meta_dirty,
+            device_id: self.device_id.clone(),
         }
     }
 
@@ -341,6 +383,7 @@ impl VaultSession {
         let valid_ids: HashSet<&str> = self.db.entries.iter().map(|e| e.uuid.as_str()).collect();
         let cleaned = sanitize_order_items(&items, &valid_ids);
 
+        let prev_ts = self.meta.entry_order.as_ref().map(|s| s.updated_at);
         match &self.meta.entry_order {
             Some(existing) if existing.items == cleaned => return false,
             None if cleaned.is_empty() => return false,
@@ -349,7 +392,7 @@ impl VaultSession {
 
         self.meta.entry_order = Some(OrderedListSyncState {
             items: cleaned,
-            updated_at: now_unix,
+            updated_at: monotonic_local_ts(now_unix, prev_ts),
             updated_by: self.device_id.clone(),
         });
         self.meta_dirty = true;
@@ -396,11 +439,16 @@ impl VaultSession {
             return false;
         }
 
+        let prev_ts = self
+            .meta
+            .folder_orders
+            .get(&norm_parent)
+            .map(|s| s.updated_at);
         self.meta.folder_orders.insert(
             norm_parent,
             OrderedListSyncState {
                 items: cleaned,
-                updated_at: now_unix,
+                updated_at: monotonic_local_ts(now_unix, prev_ts),
                 updated_by: self.device_id.clone(),
             },
         );
@@ -417,7 +465,7 @@ impl VaultSession {
             let before = order.items.len();
             order.items.retain(|id| id != entry_uuid);
             if order.items.len() != before {
-                order.updated_at = now_unix;
+                order.updated_at = monotonic_local_ts(now_unix, Some(order.updated_at));
                 order.updated_by = self.device_id.clone();
             }
         }
@@ -576,11 +624,18 @@ impl VaultSession {
                 .filter(|prev| prev.items == cleaned);
             let state = match unchanged {
                 Some(prev) => prev.clone(),
-                None => OrderedListSyncState {
-                    items: cleaned,
-                    updated_at: now_unix,
-                    updated_by: self.device_id.clone(),
-                },
+                None => {
+                    let prev_ts = self
+                        .meta
+                        .folder_orders
+                        .get(&parent_path)
+                        .map(|p| p.updated_at);
+                    OrderedListSyncState {
+                        items: cleaned,
+                        updated_at: monotonic_local_ts(now_unix, prev_ts),
+                        updated_by: self.device_id.clone(),
+                    }
+                }
             };
             next_orders.insert(parent_path, state);
         }
@@ -628,7 +683,7 @@ impl VaultSession {
             } else {
                 OrderedListSyncState {
                     items: cleaned,
-                    updated_at: now_unix,
+                    updated_at: monotonic_local_ts(now_unix, Some(prev.updated_at)),
                     updated_by: self.device_id.clone(),
                 }
             };
@@ -643,6 +698,33 @@ impl VaultSession {
         }
     }
 
+    /// Validates, normalizes, and merges an already-decrypted [`VaultDb`] into this session.
+    pub fn merge_decrypted_vault_db(
+        &mut self,
+        mut incoming: VaultDb,
+        policy: ImportConflictPolicy,
+        now_unix: u64,
+    ) -> Result<ImportSummary> {
+        if !(1..=AEGIS_DB_VERSION).contains(&incoming.version) {
+            return Err(CoreError::UnsupportedDbVersion(incoming.version));
+        }
+        normalize_vault_db(&mut incoming);
+        let extra_before = self.db.extra.len();
+        let summary = merge_vault_db(&mut self.db, incoming, policy);
+        if summary.added > 0
+            || summary.updated > 0
+            || summary.duplicated > 0
+            || summary.groups_added > 0
+            || self.db.extra.len() != extra_before
+        {
+            self.vault_dirty = true;
+        }
+        if sync_meta_after_bulk_change(&self.db, &mut self.meta, now_unix) {
+            self.meta_dirty = true;
+        }
+        Ok(summary)
+    }
+
     /// Decrypts and merges an external Aegis vault JSON payload into the active session.
     pub fn import_aegis_vault(
         &mut self,
@@ -652,18 +734,7 @@ impl VaultSession {
         now_unix: u64,
     ) -> Result<ImportSummary> {
         let incoming = decrypt_aegis_vault(json_bytes, password)?;
-        let summary = merge_vault_db(&mut self.db, incoming, policy);
-        if summary.added > 0
-            || summary.updated > 0
-            || summary.duplicated > 0
-            || summary.groups_added > 0
-        {
-            self.vault_dirty = true;
-        }
-        if sync_meta_after_bulk_change(&self.db, &mut self.meta, now_unix) {
-            self.meta_dirty = true;
-        }
-        Ok(summary)
+        self.merge_decrypted_vault_db(incoming, policy, now_unix)
     }
 
     /// Applies a deterministic bidirectional LAN sync against a remote snapshot.
@@ -737,5 +808,3 @@ fn rewrite_folder_prefixed_path(path: &str, old_norm: &str, new_norm: &str) -> S
         path.to_owned()
     }
 }
-
-const _: usize = MAX_ORDER_ITEMS;
